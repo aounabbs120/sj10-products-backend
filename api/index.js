@@ -11,11 +11,24 @@ const supplierRoutes = require('../routes/supplierRoutes');
 const socialRoutes = require('../routes/socialRoutes');
 const uploadRoutes = require('../routes/uploadRoutes');
 const internalRoutes = require('../routes/internalRoutes');
+const analyticsRoutes = require('../routes/analyticsRoutes');
+const analyticsService = require('../services/analyticsService');
 
 const app = express();
 
 // Enable trust proxy for accurate IP detection on Vercel & Nginx
 app.set('trust proxy', 1);
+
+// Live Analytics Ingestion (Mounted ABOVE IP-Ban & Rate Limiter so heartbeats never trigger DDoS ban)
+app.use('/api/analytics', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) res.setHeader('Access-Control-Allow-Origin', origin);
+    else res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-internal-api-key');
+    if (req.method === 'OPTIONS') return res.status(204).end();
+    next();
+}, express.text({ type: 'text/plain', limit: '64kb' }), express.json({ limit: '64kb' }), analyticsRoutes);
 
 // ==========================================================
 // 🛡️ 1. AUTOMATED DYNAMIC IP BANNING SYSTEM (Memory-Based)
@@ -68,6 +81,7 @@ app.use(helmet({
 // 🤖 3. EXPLOIT SCANNER & BAD BOT BLOCKER (With Auto-Ban)
 // ==========================================================
 const exploitAndBotScanner = (req, res, next) => {
+    analyticsService.recordApiBotHit(req);
     // 🚨 FIX: Cloudflare True-Client-IP prioritization
     const clientIP = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress;
     const userAgent = req.headers['user-agent'] || '';
