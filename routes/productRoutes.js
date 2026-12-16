@@ -51,14 +51,20 @@ router.get('/:id/stats', productController.getProductStats);
 // 1. Matches: /api/products/slug/bike-cover--12
 router.get('/slug/:slug', productController.getProductBySlug);
 
-// 2. Matches: /api/products/bike-cover--12
-// 🟢 FIX: Changed :id to :slug so req.params.slug is defined!
-router.get('/:slug', productController.getProductBySlug); 
-
-// --- ACTIONS ---
+/* V2_ROUTE_ORDER_FIX */
+// --- REVIEWS & ACTIONS (Before /:slug catch-all) ---
+router.get('/reviews/mine', authenticateUser, reviewController.getUserReviews);
+router.post('/reviews', authenticateUser, (req, res, next) => {
+  if (req.body && req.body.product_id && !req.params.productId) {
+    req.params.productId = req.body.product_id;
+  }
+  return reviewController.createReview(req, res, next);
+});
 router.post('/:id/view', productController.incrementProductView);
 router.get('/:productId/reviews', reviewController.getProductReviews);
 router.post('/:productId/reviews', authenticateUser, reviewController.createReview);
-router.get('/reviews/mine', authenticateUser, reviewController.getUserReviews);
+
+// 2. Matches: /api/products/bike-cover--12
+router.get('/:slug', productController.getProductBySlug);
 
 module.exports = router;

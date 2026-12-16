@@ -33,7 +33,8 @@ app.use('/api/analytics', (req, res, next) => {
 // ==========================================================
 // 🛡️ 1. AUTOMATED DYNAMIC IP BANNING SYSTEM (Memory-Based)
 // ==========================================================
-const bannedIPs = new Map(); // Stores banned IPs and unban timestamps
+const bannedIPs = new Map();
+const TRUSTED_SERVER_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '129.154.42.80', '129.159.225.126', '129.159.235.244', '129.159.238.68', '140.245.212.0']); // Stores banned IPs and unban timestamps
 
 // Clean up expired bans every 30 minutes to free memory
 setInterval(() => {
@@ -45,6 +46,8 @@ setInterval(() => {
 
 // IP Ban Middleware
 const checkIPBanList = (req, res, next) => {
+    const rawIp = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
+    if (TRUSTED_SERVER_IPS.has(rawIp)) return next();
     // 🚨 FIX: Cloudflare True-Client-IP prioritization
     const clientIP = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress;
     
@@ -65,6 +68,7 @@ app.use(checkIPBanList);
 
 // Function to manually trigger an IP Ban
 const banIPAddress = (ip, reason, durationHours = 24) => {
+    if (!ip || TRUSTED_SERVER_IPS.has(String(ip).trim())) return;
     const expiryTime = Date.now() + (durationHours * 60 * 60 * 1000);
     bannedIPs.set(ip, expiryTime);
     console.error(`🚫 [IP BANNED] IP: ${ip} | Reason: ${reason} | Duration: ${durationHours} Hours`);
@@ -96,7 +100,7 @@ const exploitAndBotScanner = (req, res, next) => {
     }
 
     // B. Detect Bad Scrapers & Bots (Allow Googlebot, Bingbot)
-    const goodBots = /Googlebot|Bingbot|Slurp|DuckDuckBot|Baiduspider|YandexBot/i;
+    /* V2_SOCIAL_AI_BOTS */ const goodBots = /Googlebot|Bingbot|Slurp|DuckDuckBot|Baiduspider|YandexBot|WhatsApp|facebookexternalhit|Twitterbot|LinkedInBot|GPTBot|OAI-SearchBot|PerplexityBot|ClaudeBot|Applebot/i;
     const badBots = /curl|wget|python|scrapy|httpx|postman|insomnia|libwww-perl|go-http-client|java/i;
 
     if (badBots.test(userAgent) && !goodBots.test(userAgent)) {
@@ -151,12 +155,13 @@ app.get('/api/internal/pulse-check', (req, res) => {
 // ==========================================================
 const apiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 500, // Limit each IP to 500 requests per window
+    max: 2500,
+    skip: (req) => TRUSTED_SERVER_IPS.has(String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim()), // Limit each IP to 500 requests per window
     handler: (req, res, next, options) => {
         // 🚨 FIX: Cloudflare True-Client-IP prioritization
         const clientIP = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress;
         // Ban the IP for 6 hours if they hit the limit continuously
-        banIPAddress(clientIP, "API Rate limit exceeded (DDoS protection)", 6);
+        // Soft 429 only - no 6h collateral CGNAT ban
         res.status(429).json({ error: options.message });
     },
     message: "Too many requests from this IP, please try again after 15 minutes."

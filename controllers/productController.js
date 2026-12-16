@@ -252,7 +252,8 @@ exports.getSearchResults = async (req, res) => {
         const cacheKey = `search_results_v17_${tokens.join('_')}_p${page}_l${limit}`;
 
         // 1. ⚡ CHECK REDIS CACHE FIRST
-        const cachedRes = await redis.get(cacheKey);
+        let cachedRes = null;
+        try { cachedRes = await redis.get(cacheKey); } catch (rErr) {}
         if (cachedRes) {
             res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
             return res.json(JSON.parse(cachedRes));
@@ -327,7 +328,7 @@ exports.getSearchResults = async (req, res) => {
                 .then(([ratings]) => (ratings || []).forEach(r => reviewMap.set(String(r.pid), r)))
                 .catch(() => {}) : Promise.resolve(),
 
-            db.social ? db.social.query("SELECT LOWER(TRIM(product_id)) as pid, COUNT(*) as c FROM product_favorites WHERE LOWER(TRIM(product_id)) IN (?) GROUP BY product_id", [pIdsNormalized])
+            (db.db_social || db.social) ? (db.db_social || db.social).query("SELECT LOWER(TRIM(product_id)) as pid, COUNT(*) as c FROM product_favorites WHERE LOWER(TRIM(product_id)) IN (?) GROUP BY product_id", [pIdsNormalized])
                 .then(([fCounts]) => (fCounts || []).forEach(f => favMap.set(String(f.pid), f.c)))
                 .catch(() => {}) : Promise.resolve(),
 
@@ -406,7 +407,7 @@ exports.getSearchResults = async (req, res) => {
         const paginatedIds = paginatedCandidates.map(c => String(c.id).trim().toLowerCase());
 
         if (paginatedIds.length === 0) {
-            return res.json({ products: [], totalCount: finalSortedIds.length, facets: null });
+            /* V2_PRODUCT_BACKEND_FIXES */ return res.json({ products: [], totalCount: finalSortedCandidates.length, facets: null });
         }
 
         // 9. FETCH FULL DETAILS ONLY FOR THE PAGINATED CHUNK (40 items)
@@ -462,7 +463,7 @@ exports.getSearchResults = async (req, res) => {
         };
 
         // Cache response
-        await redis.setEx(cacheKey, 1800, JSON.stringify(responseData));
+        try { await redis.setEx(cacheKey, 1800, JSON.stringify(responseData)); } catch (rErr) {}
         if (page === 1 && typeof saveSearchKeyword === 'function') {
             saveSearchKeyword(rawCleanQ, responseData.totalCount);
         }
@@ -773,29 +774,7 @@ exports.getMainCategories = async (req, res) => {
     } catch (error) { res.status(500).json({ categories: [] }); }
 };
 
-exports.getCategoriesWithSubcategories = async (req, res) => {
-    try {
-        const [parentsPromise, childrenPromise] = [
-            db.inventory.query("SELECT id, name, image_url, slug FROM categories WHERE parent_id IS NULL ORDER BY name ASC"),
-            db.inventory.query("SELECT id, name, image_url, slug, parent_id FROM categories WHERE parent_id IS NOT NULL")
-        ];
-        const [[parents], [children]] = await Promise.all([parentsPromise, childrenPromise]);
-        const parentMap = new Map();
-        parents.forEach(p => { p.subcategories = []; parentMap.set(p.id, p); });
-        children.forEach(child => { if (parentMap.has(child.parent_id)) { parentMap.get(child.parent_id).subcategories.push(child); } });
-        res.status(200).json({ mainCats: parents });
-    } catch (error) { res.status(500).json({ mainCats: [] }); }
-       try {
-        // ... (your existing DB code) ...
-        
-        // 🔥 5-DAY CACHE for Category Structure
-         res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=2592000, stale-while-revalidate=86400');
-        
-        res.status(200).json({ mainCats: parents });
-    } catch (error) { 
-        res.status(500).json({ mainCats: [] }); 
-    }
-};
+// Duplicate getCategoriesWithSubcategories removed cleanly
 
 /* ======================================================
    🔥 INSTANT SEARCH SUGGESTIONS (REDIS CACHED + MINIMAL SQL)
@@ -902,13 +881,13 @@ exports.getProductBySlug = async (req, res) => {
 // controllers/productController.js (Inside getProductBySlug function)
 
 const [varRes, supRes, revRes, relRes, catRes, promotedRes, favCountRes, discountRes] = await Promise.all([
-    db.oracle.query("SELECT id, custom_color as color, custom_size as size, price, stock, image_url as image FROM variants WHERE product_id = $1", [product.id]), 
+    db.oracle.query("SELECT id, custom_color as color, custom_size as size, price, stock, sku, image_url as image FROM variants WHERE product_id = $1", [product.id]), 
     db.suppliers.query("SELECT id, brand_name, profile_pic, verified_status, supplier_code, average_rating, followers_count, total_products, city FROM suppliers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?)) LIMIT 1", [String(product.supplier_id || '').trim()]),
-    db.reviews.query("SELECT id, user_name, rating, comment, created_at FROM reviews WHERE product_id = ? ORDER BY created_at DESC LIMIT 10", [product.id]),
+    db.reviews.query("SELECT id, user_name, rating, comment, image_urls, created_at FROM reviews WHERE product_id = ? ORDER BY created_at DESC LIMIT 10", [product.id]),
     db.oracle.query("SELECT id, title, slug, sku, price, discounted_price, image_url, image_urls, video_url, supplier_id FROM products WHERE category_id = $1 AND id != $2 AND status='in_stock' LIMIT 8", [product.category_id || '0', product.id]),
     db.inventory.query("SELECT c1.name as sub_name, c1.slug as sub_slug, c2.name as parent_name, c2.slug as parent_slug FROM categories c1 LEFT JOIN categories c2 ON c1.parent_id = c2.id WHERE c1.id = ?", [product.category_id || '0']),
     db.inventory.query("SELECT id FROM promoted_products WHERE product_id = ? AND payment_status='paid' AND end_date > NOW() LIMIT 1", [product.id]),
-    db.social ? db.social.query("SELECT COUNT(*) as total FROM product_favorites WHERE product_id = ?", [product.id]) : Promise.resolve([[{total: 0}]]),
+    (db.db_social || db.social) ? (db.db_social || db.social).query("SELECT COUNT(*) as total FROM product_favorites WHERE product_id = ?", [product.id]) : Promise.resolve([[{total: 0}]]),
     
     // 🟢 FIX: Select ALL columns (d.*) from discounts table to catch 'expiration' column
     db.inventory.query("SELECT d.* FROM discount_products dp JOIN discounts d ON dp.discount_id = d.id WHERE d.is_active = 1 AND dp.product_id = ? LIMIT 1", [product.id]).catch(() => [[ ]])
@@ -1157,10 +1136,10 @@ exports.getProductsByCategorySlug = async (req, res) => {
             pIndex++;
         }
 
-        // --- C. Price Filter ---
+        // --- C. Price Filter (Uses actual selling price) ---
         if (maxPrice) {
-            sql += ` AND price <= $${pIndex}`;
-            countSql += ` AND price <= $${pIndex}`;
+            sql += ` AND COALESCE(discounted_price, price) <= $${pIndex}`;
+            countSql += ` AND COALESCE(discounted_price, price) <= $${pIndex}`;
             args.push(parseFloat(maxPrice));
             pIndex++;
         }
@@ -1172,9 +1151,9 @@ exports.getProductsByCategorySlug = async (req, res) => {
             countSql += videoClause;
         }
 
-        // --- E. Sorting ---
-        if (sort === 'price_high') sql += ` ORDER BY price DESC`;
-        else if (sort === 'price_low') sql += ` ORDER BY price ASC`;
+        // --- E. Sorting (Uses actual selling price) ---
+        if (sort === 'price_high') sql += ` ORDER BY COALESCE(discounted_price, price) DESC`;
+        else if (sort === 'price_low') sql += ` ORDER BY COALESCE(discounted_price, price) ASC`;
         else sql += ` ORDER BY created_at DESC`;
 
         // --- F. Pagination ---
@@ -1655,9 +1634,9 @@ exports.getPopularProducts = async (req, res) => {
 
         // 2. Get IDs of the most favorited products from TiDB MySQL (Social DB)
         let favIds = [];
-        if (db.social) {
+        if ((db.db_social || db.social)) {
             try {
-                const [favRows] = await db.social.query("SELECT product_id, COUNT(*) as fav_count FROM product_favorites GROUP BY product_id ORDER BY fav_count DESC LIMIT 45");
+                const [favRows] = await (db.db_social || db.social).query("SELECT product_id, COUNT(*) as fav_count FROM product_favorites GROUP BY product_id ORDER BY fav_count DESC LIMIT 45");
                 favIds = favRows.map(r => String(r.product_id));
             } catch(e) { console.error("Social DB Query Warning:", e.message); }
         }
@@ -1686,9 +1665,9 @@ exports.getPopularProducts = async (req, res) => {
 
         // Fetch exact favorites counts for these products from TiDB (Social DB)
         let favMap = new Map();
-        if (db.social && popularIds.length > 0) {
+        if ((db.db_social || db.social) && popularIds.length > 0) {
             try {
-                const [fCounts] = await db.social.query("SELECT product_id, COUNT(*) as c FROM product_favorites WHERE product_id IN (?) GROUP BY product_id", [popularIds]);
+                const [fCounts] = await (db.db_social || db.social).query("SELECT product_id, COUNT(*) as c FROM product_favorites WHERE product_id IN (?) GROUP BY product_id", [popularIds]);
                 fCounts.forEach(f => favMap.set(String(f.product_id), f.c));
             } catch(e){}
         }
