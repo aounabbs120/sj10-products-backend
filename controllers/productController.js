@@ -250,7 +250,7 @@ exports.getSearchResults = async (req, res) => {
         const tokens = rawCleanQ.replace(/[^a-zA-Z0-9]/g, ' ').split(/\s+/).filter(w => w.length > 0);
         
         // Cache Key
-        const cacheKey = `search_results_v19_${tokens.join('_')}_p${page}_l${limit}`;
+        const cacheKey = `search_results_v20_${tokens.join('_')}_p${page}_l${limit}`;
 
         // 1. ⚡ CHECK REDIS CACHE FIRST
         let cachedRes = null;
@@ -301,49 +301,63 @@ exports.getSearchResults = async (req, res) => {
             }
         }
 
-        // 2. FETCH ALL ACTIVE PROMOTED IDs FROM MYSQL
-        const [pRows] = await db.inventory.query(
-            "SELECT product_id FROM promoted_products WHERE payment_status IN ('paid', 'approved', 'active', 'verification_pending')"
-        ).catch(() => [[]]);
-        const promotedIdsList = (pRows || []).map(r => String(r.product_id).trim().toLowerCase()).filter(Boolean);
-        const promotedSet = new Set(promotedIdsList);
-
-        // 3. FETCH MATCHING IDs ONLY (Up to 1000 for full catalog range support)
+        // 2 & 3. PARALLEL: Promoted IDs + Active Discounts + Meilisearch (Limit 400 for blazing speed)
+        const promotedSet = new Set();
+        const discountSet = new Set();
         let matchedIds = [];
 
-        // A. Try Meilisearch First
-        try {
-            const index = meiliClient.index('products');
-            const searchRes = await index.search(rawCleanQ, { 
-                limit: 1000, 
-                offset: 0, 
-                attributesToRetrieve: ['id'] 
-            });
-            matchedIds = searchRes.hits.map(hit => String(hit.id).trim().toLowerCase());
-            console.log(`✅ [MEILISEARCH] Found ${matchedIds.length} candidate matches.`);
-        } catch (e) { 
-            console.warn("Meili Offline, falling back to Postgres"); 
-        }
+        const fetchPromoted = db.inventory
+            ? db.inventory.query(
+                "SELECT product_id FROM promoted_products WHERE payment_status IN ('paid', 'approved', 'active', 'verification_pending')"
+              ).then(([rows]) => (rows || []).forEach(r => {
+                const id = String(r.product_id || '').trim().toLowerCase();
+                if (id) promotedSet.add(id);
+              })).catch(() => {})
+            : Promise.resolve();
+
+        const fetchDiscountedIds = db.inventory
+            ? db.inventory.query(
+                "SELECT dp.product_id FROM discount_products dp JOIN discounts d ON dp.discount_id = d.id WHERE d.is_active = 1"
+              ).then(([rows]) => (rows || []).forEach(r => {
+                const id = String(r.product_id || '').trim().toLowerCase();
+                if (id) discountSet.add(id);
+              })).catch(() => {})
+            : Promise.resolve();
+
+        const fetchMeili = (async () => {
+            try {
+                const index = meiliClient.index('products');
+                const searchRes = await index.search(rawCleanQ, {
+                    limit: 400,
+                    offset: 0,
+                    attributesToRetrieve: ['id']
+                });
+                matchedIds = (searchRes.hits || []).map(hit => String(hit.id).trim().toLowerCase());
+                console.log(`✅ [MEILISEARCH] Found ${matchedIds.length} candidate matches.`);
+            } catch (e) {
+                console.warn("Meili Offline, falling back to Postgres");
+            }
+        })();
+
+        await Promise.all([fetchPromoted, fetchDiscountedIds, fetchMeili]);
 
         // B. Postgres Fallback (ignore generic 'sj10' prefix when other tokens exist)
         const effectiveTokens = tokens.filter(t => t !== 'sj10');
         const pgTokens = effectiveTokens.length > 0 ? effectiveTokens : tokens;
         if (matchedIds.length === 0 && db.oracle && pgTokens.length > 0) {
             try {
-                let pgConditions = pgTokens.map((_, idx) => `LOWER(REPLACE(title, '-', ' ')) ILIKE ${idx + 1}`);
-                let pgParams = pgTokens.map(t => `%${t}%`);
-
-                // Search database for up to 1000 matching IDs
+                const pgConditions = pgTokens.map((_, idx) => `LOWER(REPLACE(title, '-', ' ')) ILIKE $${idx + 1}`);
+                const pgParams = pgTokens.map(t => `%${t}%`);
                 const pgSql = `
-                    SELECT id FROM products 
+                    SELECT id FROM products
                     WHERE status = 'in_stock' AND (${pgConditions.map((cond, idx) => `(${cond} OR LOWER(sku) ILIKE $${idx + 1})`).join(' OR ')})
-                    LIMIT 1000
+                    LIMIT 400
                 `;
                 const pgRes = await db.oracle.query(pgSql, pgParams);
-                matchedIds = pgRes.rows.map(r => String(r.id).trim().toLowerCase());
+                matchedIds = (pgRes.rows || []).map(r => String(r.id).trim().toLowerCase());
                 console.log(`🟢 [POSTGRES FALLBACK] Found ${matchedIds.length} matches.`);
-            } catch(pgErr) { 
-                console.error("Postgres Tokenizer Error:", pgErr.message); 
+            } catch (pgErr) {
+                console.error("Postgres Tokenizer Error:", pgErr.message);
             }
         }
 
@@ -351,18 +365,26 @@ exports.getSearchResults = async (req, res) => {
             return res.json({ products: [], totalCount: 0, facets: null });
         }
 
-        // 4. FETCH SMALL ATTRIBUTES (Id, Title, Views, Supplier) FOR MATCHED IDs TO RANK THEM
-        const [lightweightProducts] = await Promise.all([
-            getProductsFromOracleByIds(matchedIds) // Returns lightweight array of matching products
-        ]);
+        // 4. LIGHTWEIGHT ORACLE FETCH (ONLY ranking columns -> ~92% less DB transfer!)
+        const cappedIds = [...new Set(matchedIds)].slice(0, 400);
+        const rankPlaceholders = cappedIds.map((_, i) => `$${i + 1}`).join(',');
+        const lightRes = await db.oracle.query(
+            `SELECT id, title, price, discounted_price, views, supplier_id FROM products WHERE id IN (${rankPlaceholders}) AND status = 'in_stock'`,
+            cappedIds
+        ).catch(() => ({ rows: [] }));
+        const lightweightProducts = lightRes.rows || [];
+
+        if (lightweightProducts.length === 0) {
+            return res.json({ products: [], totalCount: 0, facets: null });
+        }
 
         const pIdsNormalized = lightweightProducts.map(p => String(p.id).trim().toLowerCase());
-        const supplierIdsList = [...new Set(lightweightProducts.map(p => String(p.supplier_id || p.supplier?.id || '').trim().toLowerCase()))].filter(Boolean);
+        const supplierIdsList = [...new Set(lightweightProducts.map(p => String(p.supplier_id || '').trim().toLowerCase()))].filter(Boolean);
 
-        // 5. FETCH METRICS FOR THESE MATCHED IDs IN BATCH (Extremely Fast)
-        let reviewMap = new Map();
-        let favMap = new Map();
-        let supplierFollowersMap = new Map();
+        // 5. PARALLEL METRICS BATCH (Reviews + Favorites + Supplier Followers)
+        const reviewMap = new Map();
+        const favMap = new Map();
+        const supplierFollowersMap = new Map();
 
         await Promise.all([
             db.reviews ? db.reviews.query("SELECT LOWER(TRIM(product_id)) as pid, avg_rating, review_count FROM product_ratings WHERE LOWER(TRIM(product_id)) IN (?)", [pIdsNormalized])
@@ -370,85 +392,61 @@ exports.getSearchResults = async (req, res) => {
                 .catch(() => {}) : Promise.resolve(),
 
             (db.db_social || db.social) ? (db.db_social || db.social).query("SELECT LOWER(TRIM(product_id)) as pid, COUNT(*) as c FROM product_favorites WHERE LOWER(TRIM(product_id)) IN (?) GROUP BY product_id", [pIdsNormalized])
-                .then(([fCounts]) => (fCounts || []).forEach(f => favMap.set(String(f.pid), f.c)))
+                .then(([fCounts]) => (fCounts || []).forEach(f => favMap.set(String(f.pid), parseInt(f.c || 0))))
                 .catch(() => {}) : Promise.resolve(),
 
             db.suppliers && supplierIdsList.length > 0 ? db.suppliers.query("SELECT LOWER(TRIM(id)) as sid, followers_count FROM suppliers WHERE LOWER(TRIM(id)) IN (?)", [supplierIdsList])
-                .then(([sups]) => (sups || []).forEach(s => supplierFollowersMap.set(String(s.sid), parseInt(s.followers_count || 0))))
+                .then(([sups]) => (sups || []).forEach(sup => supplierFollowersMap.set(String(sup.sid), parseInt(sup.followers_count || 0))))
                 .catch(() => {}) : Promise.resolve()
         ]);
 
-        // 6. ATTACH METRICS & CALCULATE WORD MATCH SCORE
-        const todayString = new Date().toISOString().slice(0, 10);
-        const seedString = `${rawCleanQ}_${todayString}`;
-
+        // 6. ATTACH RANKING METRICS
+        const totalTokens = pgTokens.length;
         const candidates = lightweightProducts.map(p => {
             const pid = String(p.id).trim().toLowerCase();
-            const sid = String(p.supplier_id || p.supplier?.id || '').trim().toLowerCase();
+            const sid = String(p.supplier_id || '').trim().toLowerCase();
             const rData = reviewMap.get(pid);
+            const priceVal = parseFloat(p.price || 0);
+            const discVal = parseFloat(p.discounted_price || priceVal);
+            const hasPriceCut = priceVal > 0 && discVal > 0 && discVal < priceVal;
+            const discountPct = hasPriceCut ? Math.round(((priceVal - discVal) / priceVal) * 100) : 0;
+            const matchScore = calculateMatchScore(p.title, pgTokens);
 
             return {
                 id: p.id,
-                title: p.title || '',
                 is_promoted: promotedSet.has(pid),
-                match_score: calculateMatchScore(p.title, tokens), // Word match count
-                review_count: rData ? parseInt(rData.review_count || 0) : parseInt(p.review_count || 0),
-                favorites: favMap.get(pid) || parseInt(p.favorites || 0),
-                followers_count: supplierFollowersMap.get(sid) || parseInt(p.supplier?.followers_count || 0),
+                match_score: matchScore,
+                is_full_match: totalTokens <= 1 || matchScore >= totalTokens,
+                review_count: rData ? parseInt(rData.review_count || 0) : 0,
+                is_discounted: discountSet.has(pid) || hasPriceCut,
+                discount_pct: discountPct,
+                favorites: favMap.get(pid) || 0,
+                followers_count: supplierFollowersMap.get(sid) || 0,
                 views: parseInt(p.views || 0)
             };
         });
 
-        // 7. MULTI-TIER RELEVANCE RANKING ENGINE
+        // 7. STRICT PRIORITY ORDER:
+        //    (Multi-word full match guard) -> Promoted -> Most Reviewed -> Discounted (% OFF) -> Popular (Favorites -> Followers -> Views)
         candidates.sort((a, b) => {
-            // Tier 1: Promoted products matching search terms always come first
+            if (b.is_full_match !== a.is_full_match) return (b.is_full_match ? 1 : 0) - (a.is_full_match ? 1 : 0);
             if (b.is_promoted !== a.is_promoted) return (b.is_promoted ? 1 : 0) - (a.is_promoted ? 1 : 0);
-            
-            // Tier 2: Match Score (Highest matched words first)
-            if (b.match_score !== a.match_score) return b.match_score - a.match_score;
-            
-            // Tier 3: Most Reviewed (Highest Sales & Trust)
             if (b.review_count !== a.review_count) return b.review_count - a.review_count;
-            
-            // Tier 4: Most Favorited
+            if (b.is_discounted !== a.is_discounted) return (b.is_discounted ? 1 : 0) - (a.is_discounted ? 1 : 0);
+            if (b.discount_pct !== a.discount_pct) return b.discount_pct - a.discount_pct;
             if (b.favorites !== a.favorites) return b.favorites - a.favorites;
-            
-            // Tier 5: Supplier followers count
             if (b.followers_count !== a.followers_count) return b.followers_count - a.followers_count;
-            
-            // Tier 6: Views
             return b.views - a.views;
         });
 
-        // Group by match score to apply randomized shuffle within same relevance scores
-        // This ensures catalog freshness without breaking the strict matching relevance
-        const groupedByScore = {};
-        candidates.forEach(c => {
-            const key = `${c.is_promoted ? 'promo' : 'org'}_score_${c.match_score}`;
-            if (!groupedByScore[key]) groupedByScore[key] = [];
-            groupedByScore[key].push(c);
-        });
+        const finalSortedCandidates = candidates;
 
-        let finalSortedCandidates = [];
-        Object.keys(groupedByScore).sort((a, b) => {
-            // Sort groups: promoted first, then highest scores
-            if (a.startsWith('promo') && !b.startsWith('promo')) return -1;
-            if (!a.startsWith('promo') && b.startsWith('promo')) return 1;
-            const scoreA = parseInt(a.replace(/[^0-9]/g, '')) || 0;
-            const scoreB = parseInt(b.replace(/[^0-9]/g, '')) || 0;
-            return scoreB - scoreA;
-        }).forEach(key => {
-            // Seeded shuffle within each group to keep it stable but fresh
-            const shuffledGroup = seededShuffle(groupedByScore[key], `${seedString}_${key}`);
-            finalSortedCandidates = [...finalSortedCandidates, ...shuffledGroup];
-        });
-
-        // 8. ID-LEVEL PAGINATION ON THE RANKED CANDIDATES
+        // 8. ID-LEVEL PAGINATION
         const paginatedCandidates = finalSortedCandidates.slice(offset, offset + limit);
         const paginatedIds = paginatedCandidates.map(c => String(c.id).trim().toLowerCase());
 
         if (paginatedIds.length === 0) {
-            /* V2_PRODUCT_BACKEND_FIXES */ return res.json({ products: [], totalCount: finalSortedCandidates.length, facets: null });
+            return res.json({ products: [], totalCount: finalSortedCandidates.length, facets: null });
         }
 
         // 9. FETCH FULL DETAILS ONLY FOR THE PAGINATED CHUNK (40 items)
