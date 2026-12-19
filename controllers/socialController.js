@@ -55,7 +55,7 @@ const getProductsFromOracleByIds = async (productIds) => {
     if (!productIds || productIds.length === 0) return [];
     try {
         const placeholders = productIds.map((_, i) => `$${i + 1}`).join(',');
-        const sql = `SELECT id, title, image_urls, image_url, price, discounted_price, slug, supplier_id FROM products WHERE id IN (${placeholders})`;
+        const sql = `SELECT id, title, image_urls, image_url, price, discounted_price, quantity, sku, slug, supplier_id FROM products WHERE id IN (${placeholders})`;
         const res = await db.oracle.query(sql, productIds);
         return res.rows || [];
     } catch (e) { 
