@@ -138,6 +138,7 @@ const constructProductCards = async (rawProducts) => {
                 avg_rating: parseFloat(rData.avg_rating || 0),
                 review_count: parseInt(rData.review_count) || 0,
                 views: dbViews + bufferViews, // <--- Dono ko plus kar diya
+                quantity: parseInt(p.quantity ?? 0, 10) || 0,
             };
         });
     } catch (e) {
@@ -249,7 +250,7 @@ exports.getSearchResults = async (req, res) => {
         const tokens = rawCleanQ.replace(/[^a-zA-Z0-9]/g, ' ').split(/\s+/).filter(w => w.length > 0);
         
         // Cache Key
-        const cacheKey = `search_results_v17_${tokens.join('_')}_p${page}_l${limit}`;
+        const cacheKey = `search_results_v18_${tokens.join('_')}_p${page}_l${limit}`;
 
         // 1. ⚡ CHECK REDIS CACHE FIRST
         let cachedRes = null;
@@ -622,7 +623,7 @@ exports.getProductStats = async (req, res) => {
    ====================================================== */
 exports.getHomepageData = async (req, res) => {
     // 🔥 Cache Key 'v7' kar di hai taake purana kharab cache clear ho jaye
-    const cacheKey = "homepage_master_cache_v7"; 
+    const cacheKey = "homepage_master_cache_v8"; 
     
     try {
         // ==========================================
@@ -884,7 +885,7 @@ const [varRes, supRes, revRes, relRes, catRes, promotedRes, favCountRes, discoun
     db.oracle.query("SELECT id, custom_color as color, custom_size as size, price, stock, sku, image_url as image FROM variants WHERE product_id = $1", [product.id]), 
     db.suppliers.query("SELECT id, brand_name, profile_pic, verified_status, supplier_code, average_rating, followers_count, total_products, city FROM suppliers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?)) LIMIT 1", [String(product.supplier_id || '').trim()]),
     db.reviews.query("SELECT id, user_name, rating, comment, image_urls, created_at FROM reviews WHERE product_id = ? ORDER BY created_at DESC LIMIT 10", [product.id]),
-    db.oracle.query("SELECT id, title, slug, sku, price, discounted_price, image_url, image_urls, video_url, supplier_id FROM products WHERE category_id = $1 AND id != $2 AND status='in_stock' LIMIT 8", [product.category_id || '0', product.id]),
+    db.oracle.query("SELECT id, title, slug, sku, price, discounted_price, quantity, image_url, image_urls, video_url, supplier_id FROM products WHERE category_id = $1 AND id != $2 AND status='in_stock' LIMIT 8", [product.category_id || '0', product.id]),
     db.inventory.query("SELECT c1.name as sub_name, c1.slug as sub_slug, c2.name as parent_name, c2.slug as parent_slug FROM categories c1 LEFT JOIN categories c2 ON c1.parent_id = c2.id WHERE c1.id = ?", [product.category_id || '0']),
     db.inventory.query("SELECT id FROM promoted_products WHERE product_id = ? AND payment_status='paid' AND end_date > NOW() LIMIT 1", [product.id]),
     (db.db_social || db.social) ? (db.db_social || db.social).query("SELECT COUNT(*) as total FROM product_favorites WHERE product_id = ?", [product.id]) : Promise.resolve([[{total: 0}]]),
@@ -896,7 +897,7 @@ const [varRes, supRes, revRes, relRes, catRes, promotedRes, favCountRes, discoun
         let relatedRaw = relRes.rows || [];
         if (relatedRaw.length === 0) {
             const fallbackRes = await db.oracle.query(
-                "SELECT id, title, slug, sku, price, discounted_price, image_url, image_urls, video_url, supplier_id FROM products WHERE id != $1 AND status='in_stock' ORDER BY created_at DESC LIMIT 8",
+                "SELECT id, title, slug, sku, price, discounted_price, quantity, image_url, image_urls, video_url, supplier_id FROM products WHERE id != $1 AND status='in_stock' ORDER BY created_at DESC LIMIT 8",
                 [product.id]
             );
             relatedRaw = fallbackRes.rows || [];
@@ -1475,7 +1476,7 @@ exports.getLatestProductsRealTime = async (req, res) => {
 
         // Seedha Oracle se 40 latest products uthao (No Turso Shards!)
         const sql = `
-            SELECT id, title, slug, sku, price, discounted_price, 
+            SELECT id, title, slug, sku, price, discounted_price, quantity, 
                    image_urls, video_url, supplier_id, created_at 
             FROM products 
             WHERE status = 'in_stock'
@@ -1512,7 +1513,7 @@ exports.getProductCards = async (req, res) => {
 
         // 1. Fetch from Oracle (No Shards needed!)
         const sql = `
-            SELECT id, title, slug, sku, price, discounted_price, 
+            SELECT id, title, slug, sku, price, discounted_price, quantity, 
                    image_url, image_urls, video_url, supplier_id 
             FROM products 
             WHERE status = 'in_stock'
@@ -1590,7 +1591,8 @@ exports.getProductCards = async (req, res) => {
                 b: sInfo.brand,           // brand
                 r: rInfo.rating,          // rating
                 rc: rInfo.count,          // review count
-                hv: hasVideo              // has video
+                hv: hasVideo,             // has video
+                q: parseInt(p.quantity ?? 0, 10) || 0
             };
         });
 
