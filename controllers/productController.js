@@ -1839,106 +1839,113 @@ exports.getSearchSitemapIndex = async (req, res) => {
    ====================================================== */
 exports.getSearchSitemapChunk = async (req, res) => {
     const rawPage = String(req.params.page || '1').replace(/[^0-9]/g, '');
-    const page = parseInt(rawPage) || 1;
+    const page = parseInt(rawPage, 10) || 1;
     const limit = 1000;
     const offset = (page - 1) * limit;
-
-    const cacheKey = `google_search_sitemap_chunk_v12_page_${page}`;
+    const cacheKey = `google_search_sitemap_chunk_v13_page_${page}`;
 
     try {
-        const cachedXml = await redis.get(cacheKey);
+        const cachedXml = await redis.get(cacheKey).catch(() => null);
         if (cachedXml) {
             res.set('Content-Type', 'application/xml');
+            res.set('Cache-Control', 'public, max-age=3600, s-maxage=86400');
             return res.send(cachedXml);
         }
 
-        console.log(`🟢 [LIVE DB] Generating Search Sitemap Chunk Page ${page}...`);
+        const BASE_URL = 'https://www.sj10.pk';
+        const R2_URL = process.env.CF_PUBLIC_URL || 'https://media.sj10.pk';
 
-        const BASE_URL = "https://www.sj10.pk";
-        const R2_URL = process.env.CF_PUBLIC_URL || "https://media.sj10.pk";
+        // 1. Fetch keywords + 1 cached pool of popular products (1 DB hit instead of 1,000 sequential ILIKE queries!)
+        const poolCacheKey = 'sitemap_prod_img_pool_v1';
+        const getProdPool = async () => {
+            try {
+                const cPool = await redis.get(poolCacheKey);
+                if (cPool) return JSON.parse(cPool);
+            } catch (_) {}
+            const resPg = await db.oracle.query(
+                "SELECT title, image_url, image_urls FROM products WHERE status = 'in_stock' ORDER BY views DESC LIMIT 2000"
+            ).catch(() => ({ rows: [] }));
+            const compactPool = (resPg.rows || []).map((p) => {
+                let rawImg = p.image_url;
+                if (!rawImg && p.image_urls) {
+                    try {
+                        const arr = typeof p.image_urls === 'string' ? JSON.parse(p.image_urls) : p.image_urls;
+                        if (Array.isArray(arr) && arr[0]) rawImg = arr[0];
+                    } catch (_) {}
+                }
+                let imgUrl = `${BASE_URL}/logo.png`;
+                if (rawImg) {
+                    if (rawImg.startsWith('http')) imgUrl = rawImg;
+                    else if (rawImg.startsWith('/')) imgUrl = `${BASE_URL}${rawImg}`;
+                    else imgUrl = `${R2_URL}/${rawImg.replace(/^\//, '')}`;
+                }
+                return { t: String(p.title || ''), tl: String(p.title || '').toLowerCase(), img: imgUrl };
+            });
+            if (compactPool.length > 0) {
+                redis.setEx(poolCacheKey, 7200, JSON.stringify(compactPool)).catch(() => {});
+            }
+            return compactPool;
+        };
 
-        const [keywords] = await db.inventory.query(
-            `SELECT keyword FROM search_keywords WHERE has_results = 1 ORDER BY search_count DESC LIMIT ${limit} OFFSET ${offset}`
-        ).catch((err) => {
-            console.error("🔴 Live MySQL Error:", err.message);
-            return [[]];
-        });
+        const [[keywords], prodPool] = await Promise.all([
+            db.inventory.query(
+                `SELECT keyword FROM search_keywords WHERE has_results = 1 ORDER BY search_count DESC LIMIT ${limit} OFFSET ${offset}`
+            ).catch(() => [[]]),
+            getProdPool()
+        ]);
 
-        console.log(`📦 [LIVE SITEMAP] Keywords fetched: ${keywords ? keywords.length : 0}`);
-
-        // 🚨 SCREEN DEBUGGER XML IF 0 ROWS FOUND
         if (!keywords || keywords.length === 0) {
-            const debugXml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <!-- 🛑 DEBUG ALERT: db.inventory returned 0 keywords! Check DB_INVENTORY_URL in .env on P1/P2 and run node seedKeywords.js -->\n</urlset>`;
-            return res.status(200).type('application/xml').send(debugXml);
+            const emptyXml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>`;
+            return res.status(200).type('application/xml').send(emptyXml);
         }
 
-        const escapeXml = (str) => String(str || "").replace(/[<>&'"]/g, (c) => ({'<':'&lt;','>':'&gt;','&':'&amp;','\'':'&apos;','"':'&quot;'}[c] || c));
+        const escapeXml = (str) => String(str || '').replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
         const nowIso = new Date().toISOString();
 
-        let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
-        xml += `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"\n`;
-        xml += `        xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">\n`;
-
-        for (const row of keywords) {
-            const cleanKw = row.keyword.trim().toLowerCase();
-            const encodedQuery = encodeURIComponent(cleanKw);
-            const fullUrl = `${BASE_URL}/search?q=${encodedQuery}`;
-            
-            let imageUrl = `${BASE_URL}/logo.png`;
-            let imageTitle = `${cleanKw} Online Shopping in Pakistan SJ10`;
-
-            try {
-                const firstWord = cleanKw.split(/\s+/)[0] || cleanKw;
-                const imgRes = await db.oracle.query(
-                    "SELECT image_url, image_urls, title FROM products WHERE status = 'in_stock' AND (LOWER(title) ILIKE $1 OR LOWER(title) ILIKE $2) LIMIT 1",
-                    [`%${cleanKw}%`, `%${firstWord}%`]
-                );
-
-                if (imgRes.rows.length > 0) {
-                    const p = imgRes.rows[0];
-                    if (p.title) imageTitle = p.title;
-
-                    let rawImg = p.image_url;
-                    if (!rawImg && p.image_urls) {
-                        try {
-                            const parsedImgs = typeof p.image_urls === 'string' ? JSON.parse(p.image_urls) : p.image_urls;
-                            if (Array.isArray(parsedImgs) && parsedImgs[0]) rawImg = parsedImgs[0];
-                        } catch(e){}
-                    }
-
-                    if (rawImg) {
-                        if (rawImg.startsWith('http')) imageUrl = rawImg;
-                        else if (rawImg.startsWith('/')) imageUrl = `${BASE_URL}${rawImg}`;
-                        else imageUrl = `${R2_URL}/${rawImg.replace(/^\//, '')}`;
-                    }
-                }
-            } catch(e){}
-
-            xml += `  <url>\n`;
-            xml += `    <loc>${escapeXml(fullUrl)}</loc>\n`;
-            xml += `    <lastmod>${nowIso}</lastmod>\n`;
-            xml += `    <changefreq>daily</changefreq>\n`;
-            xml += `    <priority>0.8</priority>\n`;
-            xml += `    <image:image>\n`;
-            xml += `      <image:loc>${escapeXml(imageUrl)}</image:loc>\n`;
-            xml += `      <image:title>${escapeXml(imageTitle)}</image:title>\n`;
-            xml += `    </image:image>\n`;
-            xml += `  </url>\n`;
+        // Build fast first-word index in RAM (<2ms)
+        const wordIndex = new Map();
+        for (const item of prodPool) {
+            const words = item.tl.split(/[^a-z0-9]+/).filter((w) => w.length >= 3);
+            for (const w of words) {
+                if (!wordIndex.has(w)) wordIndex.set(w, item);
+            }
         }
 
-        xml += `</urlset>`;
+        const chunks = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">'
+        ];
 
-        await redis.setEx(cacheKey, 86400, xml);
+        for (const row of keywords) {
+            const cleanKw = String(row.keyword || '').trim().toLowerCase();
+            if (!cleanKw) continue;
+            const fullUrl = `${BASE_URL}/search?q=${encodeURIComponent(cleanKw)}`;
+            const kwWords = cleanKw.split(/[^a-z0-9]+/).filter((w) => w.length >= 3);
+            let matched = null;
+            for (const w of kwWords) {
+                if (wordIndex.has(w)) { matched = wordIndex.get(w); break; }
+            }
+            const imageUrl = matched ? matched.img : `${BASE_URL}/logo.png`;
+            const imageTitle = matched ? matched.t : `${cleanKw} Online Shopping in Pakistan SJ10`;
 
+            chunks.push(
+                `  <url><loc>${escapeXml(fullUrl)}</loc><lastmod>${nowIso}</lastmod><changefreq>daily</changefreq><priority>0.8</priority>` +
+                `<image:image><image:loc>${escapeXml(imageUrl)}</image:loc><image:title>${escapeXml(imageTitle)}</image:title></image:image></url>`
+            );
+        }
+
+        chunks.push('</urlset>');
+        const xml = chunks.join('\n');
+
+        redis.setEx(cacheKey, 86400, xml).catch(() => {});
         res.set('Content-Type', 'application/xml');
         res.set('Cache-Control', 'public, max-age=3600, s-maxage=86400');
-        res.send(xml);
-
+        return res.send(xml);
     } catch (e) {
-        res.status(500).send("Error generating sitemap chunk");
+        console.error('Sitemap Chunk Error:', e.message);
+        return res.status(500).send('Error generating sitemap chunk');
     }
 };
-// Add in controllers/productController.js
 exports.getSearchSitemapCount = async (req, res) => {
     try {
         const [countRes] = await db.inventory.query("SELECT COUNT(*) as total FROM search_keywords WHERE has_results = 1");
