@@ -34,7 +34,7 @@ exports.aiSearchProducts = async (req, res) => {
         const promotedSet = new Set();
 
         const pPromoted = db.inventory
-            ? db.inventory.query("SELECT product_id FROM promoted_products WHERE payment_status IN ('paid','approved','active')")
+            ? db.inventory.query("SELECT product_id FROM promoted_products WHERE payment_status IN ('paid','approved','active','verification_pending')")
                 .then(([rows]) => (rows || []).forEach(r => promotedSet.add(String(r.product_id || '').trim().toLowerCase())))
                 .catch(() => {})
             : Promise.resolve();
