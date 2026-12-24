@@ -39,11 +39,17 @@ exports.aiSearchProducts = async (req, res) => {
                 .catch(() => {})
             : Promise.resolve();
 
-        const isTrendingMode = ['popular', 'viral', 'trending', 'best selling', 'top'].includes(rawQ.toLowerCase());
+        const strippedTrendQ = rawQ.toLowerCase().replace(/\b(trending|viral|popular|best|selling|bestselling|top|rated|ranking|rank|hot|famous|products?|items?|things?|cheez|cheezein|sj10|par|mein|dikhao)\b/g, ' ').replace(/\s+/g, ' ').trim();
+        const isTrendingMode = strippedTrendQ.length < 2 && /\b(trending|viral|popular|best|selling|bestselling|top|rank|hot|famous)\b/i.test(rawQ);
         const pSearch = (async () => {
             if (isTrendingMode && db.oracle) {
-                const topR = await db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' ORDER BY views DESC LIMIT 120").catch(() => ({ rows: [] }));
-                candidateIds = (topR.rows || []).map(r => String(r.id).trim().toLowerCase());
+                // REAL GLOBAL TRENDING: Promoted + Most Reviewed + Highest Views (NOT literal title word 'trending'!)
+                const [revTop, viewTop, promoTop] = await Promise.all([
+                    db.reviews ? db.reviews.query("SELECT product_id FROM product_ratings ORDER BY review_count DESC LIMIT 60").then(([r]) => (r || []).map(x => String(x.product_id || '').trim().toLowerCase())).catch(() => []) : Promise.resolve([]),
+                    db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' ORDER BY views DESC LIMIT 80").then(r => (r.rows || []).map(x => String(x.id).trim().toLowerCase())).catch(() => []),
+                    db.inventory ? db.inventory.query("SELECT product_id FROM promoted_products WHERE payment_status IN ('paid','approved','active','verification_pending') LIMIT 60").then(([r]) => (r || []).map(x => String(x.product_id || '').trim().toLowerCase())).catch(() => []) : Promise.resolve([])
+                ]);
+                candidateIds = [...new Set([...promoTop, ...revTop, ...viewTop])].filter(Boolean).slice(0, 150);
                 return;
             }
             try {
