@@ -158,7 +158,19 @@ exports.aiSearchProducts = async (req, res) => {
             success: true,
             totalFound: enriched.length,
             searchUrl: BASE_SITE + '/search?q=' + encodeURIComponent(rawQ),
-            products: enriched.slice(0, maxItems).map(({ _fullMatch, _matchHits, ...clean }) => clean)
+            products: (() => {
+                const seenTitlesMap = new Set();
+                const out = [];
+                for (const item of enriched) {
+                    const key = String(item.title || '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 45) + '_' + item.price;
+                    if (seenTitlesMap.has(key)) continue;
+                    seenTitlesMap.add(key);
+                    const { _fullMatch, _matchHits, ...clean } = item;
+                    out.push(clean);
+                    if (out.length >= maxItems) break;
+                }
+                return out;
+            })()
         };
 
         if (redis && typeof redis.setEx === 'function') {
