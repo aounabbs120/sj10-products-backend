@@ -1,6 +1,7 @@
 // api/routes/internalRoutes.js
 const express = require('express');
 const router = express.Router();
+const aiProductController = require('../controllers/aiProductController');
 
 // Middleware to check API Key
 const verifyInternalKey = (req, res, next) => {
@@ -31,5 +32,7 @@ router.post('/notify/new-review', (req, res) => {
     console.log("[Internal] Review Sync Received");
     res.status(200).json({ message: "Review sync received" });
 });
+
+router.post('/ai/search-products', aiProductController.aiSearchProducts);
 
 module.exports = router;
