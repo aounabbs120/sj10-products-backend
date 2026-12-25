@@ -1,6 +1,7 @@
 require('dotenv').config();
 const db = require('../config/database');
-const redis = require('../config/redis'); 
+const redis = require('../config/redis');
+const { hasWholeWord, toPgWordRegex, checkGenderFit, splitSearchTokens, getCachedSearchMeta, getHmGetViews } = require('../utils/searchHelpers'); 
 
 const meiliPkg = require('meilisearch');
 const MeiliSearch = meiliPkg.Meilisearch || meiliPkg.MeiliSearch || meiliPkg.default || meiliPkg;
@@ -79,7 +80,7 @@ const enrichWithSupplierDetails = async (products) => {
         return products.map(parseProduct); // Fallback
     }
 };
-const constructProductCards = async (rawProducts) => {
+const constructProductCards = async (rawProducts, preloaded = {}) => {
     if (!rawProducts || rawProducts.length === 0) return [];
 
     const productIds = rawProducts.map(p => p.id);
@@ -89,19 +90,19 @@ const constructProductCards = async (rawProducts) => {
     const pIdsSafe = productIds.length > 0 ? productIds : ['0'];
 
     try {
-        // 1. Redis se saara current view buffer aik hi dafa uthao (For Speed)
-        const viewBuffer = await redis.hGetAll('product_views_buffer') || {};
+        // 1. Fast Redis hmGet (ONLY requested IDs — replaces heavy 25k+ hGetAll!)
+        const viewBuffer = preloaded.viewBuffer || await getHmGetViews(redis, pIdsSafe);
 
-        // 2. TiDB MySQL Queries
+        // 2. Skip TiDB queries if caller already loaded them (zero double hits!)
         const [suppliersRes, ratingsRes, discountRes] = await Promise.all([
-            db.suppliers.query(`SELECT id, verified_status, city, brand_name FROM suppliers WHERE id IN (?)`, [sIdsSafe]).catch(() => [[ ]]),
-            db.reviews.query(`SELECT product_id, avg_rating, review_count FROM product_ratings WHERE product_id IN (?)`, [pIdsSafe]).catch(() => [[ ]]),
-            db.inventory.query(`SELECT dp.product_id, d.name FROM discount_products dp JOIN discounts d ON dp.discount_id = d.id WHERE d.is_active = 1 AND dp.product_id IN (?)`, [pIdsSafe]).catch(() => [[ ]])
+            preloaded.supplierMap ? Promise.resolve(null) : db.suppliers.query(`SELECT id, verified_status, city, brand_name FROM suppliers WHERE id IN (?)`, [sIdsSafe]).catch(() => [[]]),
+            preloaded.ratingMap ? Promise.resolve(null) : db.reviews.query(`SELECT product_id, avg_rating, review_count FROM product_ratings WHERE product_id IN (?)`, [pIdsSafe]).catch(() => [[]]),
+            preloaded.discountNameMap ? Promise.resolve(null) : db.inventory.query(`SELECT dp.product_id, d.name FROM discount_products dp JOIN discounts d ON dp.discount_id = d.id WHERE d.is_active = 1 AND dp.product_id IN (?)`, [pIdsSafe]).catch(() => [[]])
         ]);
 
-        const supplierMap = new Map((suppliersRes[0] || []).map(s => [String(s.id), s]));
-        const ratingMap = new Map((ratingsRes[0] || []).map(r => [String(r.product_id), r]));
-        const discountNameMap = new Map((discountRes[0] || []).map(d => [String(d.product_id), d.name]));
+        const supplierMap = preloaded.supplierMap || new Map((suppliersRes[0] || []).map(s => [String(s.id).trim(), s]));
+        const ratingMap = preloaded.ratingMap || new Map((ratingsRes[0] || []).map(r => [String(r.product_id).trim(), r]));
+        const discountNameMap = preloaded.discountNameMap || new Map((discountRes[0] || []).map(d => [String(d.product_id).trim(), d.name]));
 
         return rawProducts.map(p => {
             let image_urls = [];
@@ -239,31 +240,28 @@ const calculateMatchScore = (title, tokens) => {
 
 exports.getSearchResults = async (req, res) => {
     try {
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 40;
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(80, Math.max(1, parseInt(req.query.limit, 10) || 40));
         const offset = (page - 1) * limit;
         const { q } = req.query;
 
         if (!q || q.trim() === '') return res.json({ products: [], totalCount: 0, facets: null });
 
         const rawCleanQ = q.trim().toLowerCase();
-        const tokens = rawCleanQ.replace(/[^a-zA-Z0-9]/g, ' ').split(/\s+/).filter(w => w.length > 0);
-        
-        // Cache Key
-        const cacheKey = `search_results_v20_${tokens.join('_')}_p${page}_l${limit}`;
+        const cacheSlug = rawCleanQ.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'q';
+        const pageCacheKey = `search_results_v21_${cacheSlug}_p${page}_l${limit}`;
+        const sortedCacheKey = `search_sorted_v21_${cacheSlug}`;
 
-        // 1. ⚡ CHECK REDIS CACHE FIRST
-        let cachedRes = null;
-        try { cachedRes = await redis.get(cacheKey); } catch (rErr) {}
-        if (cachedRes) {
-            res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
-            return res.json(JSON.parse(cachedRes));
-        }
+        // 1. Check Full Page Redis Cache
+        try {
+            const cachedRes = await redis.get(pageCacheKey);
+            if (cachedRes) {
+                res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
+                return res.json(JSON.parse(cachedRes));
+            }
+        } catch (_) {}
 
-        console.log(`\n============================================`);
-        console.log(`🔍 [SEARCH ENGINE V19] Query: "${rawCleanQ}" | Page: ${page}`);
-
-        // EXACT SKU FAST-PATH (e.g., "SJ10-756797", "sj10 756797", "756797")
+        // 2. EXACT SKU FAST-PATH
         const skuCompact = rawCleanQ.replace(/\s+/g, '');
         const isSkuLike = /^sj10-?[a-z0-9]{4,}$/i.test(skuCompact) || /^\d{5,}$/.test(skuCompact);
         if (isSkuLike && db.oracle) {
@@ -271,12 +269,7 @@ exports.getSearchResults = async (req, res) => {
             const normalizedSku = `SJ10-${digitsOnly}`.toUpperCase();
             try {
                 const skuRes = await db.oracle.query(
-                    `SELECT * FROM products
-                     WHERE UPPER(TRIM(sku)) = $1
-                        OR UPPER(TRIM(sku)) = $2
-                        OR UPPER(REPLACE(sku, '-', '')) = $3
-                     ORDER BY (CASE WHEN status = 'in_stock' THEN 0 ELSE 1 END) ASC
-                     LIMIT 5`,
+                    `SELECT * FROM products WHERE UPPER(TRIM(sku)) = $1 OR UPPER(TRIM(sku)) = $2 OR UPPER(REPLACE(sku, '-', '')) = $3 ORDER BY (CASE WHEN status = 'in_stock' THEN 0 ELSE 1 END) ASC LIMIT 5`,
                     [normalizedSku, skuCompact.toUpperCase(), normalizedSku.replace('-', '')]
                 );
                 if (skuRes.rows.length > 0) {
@@ -286,236 +279,223 @@ exports.getSearchResults = async (req, res) => {
                         products: skuProducts,
                         totalCount: skuRes.rows.length,
                         isExactSku: true,
-                        facets: {
-                            minPrice: firstP ? (firstP.discounted_price || firstP.price || 0) : 0,
-                            maxPrice: firstP ? (firstP.discounted_price || firstP.price || 0) : 0,
-                            categories: []
-                        }
+                        facets: { minPrice: firstP ? (firstP.discounted_price || firstP.price || 0) : 0, maxPrice: firstP ? (firstP.discounted_price || firstP.price || 0) : 0, categories: [] }
                     };
-                    try { await redis.setEx(cacheKey, 600, JSON.stringify(singleResp)); } catch (_) {}
+                    redis.setEx(pageCacheKey, 600, JSON.stringify(singleResp)).catch(() => {});
                     res.setHeader('Cache-Control', 'public, max-age=300, s-maxage=600');
                     return res.json(singleResp);
                 }
-            } catch (skuErr) {
-                console.warn('Exact SKU lookup error:', skuErr.message);
+            } catch (_) {}
+        }
+
+        // 3. Load 5-min Redis-cached Meta (Active/Paid Promoted + Discounts + Categories)
+        const meta = await getCachedSearchMeta(db, redis);
+        const catById = new Map((meta.categories || []).map((c) => [c.id, c]));
+        const discountNameMap = new Map((meta.discounts || []).map(([pid, name]) => [pid, name]));
+
+        // 4. Check Sorted-IDs Cache (Page 2, Page 3 run in ~50ms without Meilisearch/ranking!)
+        let finalSortedCandidates = null;
+        try {
+            const cachedSorted = await redis.get(sortedCacheKey);
+            if (cachedSorted) finalSortedCandidates = JSON.parse(cachedSorted);
+        } catch (_) {}
+
+        if (!Array.isArray(finalSortedCandidates)) {
+            const { allTokens, coreTokens, modifierTokens, gender } = splitSearchTokens(rawCleanQ);
+            const promotedSet = new Set(meta.promotedIds || []);
+            const coreCatIds = new Set();
+            for (const c of (meta.categories || [])) {
+                if (coreTokens.some((tk) => hasWholeWord(c.name.toLowerCase(), tk))) coreCatIds.add(c.id);
             }
-        }
+            const catIdsArr = Array.from(coreCatIds);
+            const searchPrimary = coreTokens.join(' ') || rawCleanQ;
 
-        // 2 & 3. PARALLEL: Promoted IDs + Active Discounts + Meilisearch (Limit 400 for blazing speed)
-        const promotedSet = new Set();
-        const discountSet = new Set();
-        let matchedIds = [];
+            // Parallel: Meilisearch ('all' -> 'last' fallback) + Category In-Stock Products
+            const [meiliIds, catIds] = await Promise.all([
+                (async () => {
+                    try {
+                        const idx = meiliClient.index('products');
+                        const r1 = await idx.search(rawCleanQ, { limit: 350, matchingStrategy: 'all', attributesToRetrieve: ['id'] });
+                        let hits = (r1.hits || []).map((h) => String(h.id).trim());
+                        if (hits.length < 30 && searchPrimary !== rawCleanQ) {
+                            const r2 = await idx.search(searchPrimary, { limit: 250, matchingStrategy: 'all', attributesToRetrieve: ['id'] });
+                            hits = [...new Set([...hits, ...(r2.hits || []).map((h) => String(h.id).trim())])];
+                        }
+                        if (hits.length < 15) {
+                            const r3 = await idx.search(searchPrimary, { limit: 200, matchingStrategy: 'last', attributesToRetrieve: ['id'] });
+                            hits = [...new Set([...hits, ...(r3.hits || []).map((h) => String(h.id).trim())])];
+                        }
+                        return hits;
+                    } catch (_) { return []; }
+                })(),
+                (catIdsArr.length > 0 && db.oracle)
+                    ? db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND category_id = ANY($1::text[]) ORDER BY views DESC LIMIT 200", [catIdsArr])
+                        .then((r) => (r.rows || []).map((x) => String(x.id).trim())).catch(() => [])
+                    : Promise.resolve([])
+            ]);
 
-        const fetchPromoted = db.inventory
-            ? db.inventory.query(
-                "SELECT product_id FROM promoted_products WHERE payment_status IN ('paid', 'approved', 'active', 'verification_pending')"
-              ).then(([rows]) => (rows || []).forEach(r => {
-                const id = String(r.product_id || '').trim().toLowerCase();
-                if (id) promotedSet.add(id);
-              })).catch(() => {})
-            : Promise.resolve();
+            let matchedIds = [...new Set([...catIds, ...meiliIds])];
 
-        const fetchDiscountedIds = db.inventory
-            ? db.inventory.query(
-                "SELECT dp.product_id FROM discount_products dp JOIN discounts d ON dp.discount_id = d.id WHERE d.is_active = 1"
-              ).then(([rows]) => (rows || []).forEach(r => {
-                const id = String(r.product_id || '').trim().toLowerCase();
-                if (id) discountSet.add(id);
-              })).catch(() => {})
-            : Promise.resolve();
-
-        const fetchMeili = (async () => {
-            try {
-                const index = meiliClient.index('products');
-                const searchRes = await index.search(rawCleanQ, {
-                    limit: 400,
-                    offset: 0,
-                    attributesToRetrieve: ['id']
-                });
-                matchedIds = (searchRes.hits || []).map(hit => String(hit.id).trim().toLowerCase());
-                console.log(`✅ [MEILISEARCH] Found ${matchedIds.length} candidate matches.`);
-            } catch (e) {
-                console.warn("Meili Offline, falling back to Postgres");
+            // Postgres whole-word fallback (\m..\M) if few hits
+            if (matchedIds.length < 10 && db.oracle && coreTokens.length > 0) {
+                const pgConds = coreTokens.map((_, i) => `(title ~* $${i + 1} OR LOWER(sku) ILIKE $${coreTokens.length + i + 1})`).join(' OR ');
+                const pgParams = [...coreTokens.map((t) => toPgWordRegex(t)), ...coreTokens.map((t) => `%${t}%`)];
+                const pgRes = await db.oracle.query(`SELECT id FROM products WHERE status = 'in_stock' AND (${pgConds}) LIMIT 200`, pgParams).catch(() => ({ rows: [] }));
+                matchedIds = [...new Set([...matchedIds, ...(pgRes.rows || []).map((r) => String(r.id).trim())])];
             }
-        })();
 
-        await Promise.all([fetchPromoted, fetchDiscountedIds, fetchMeili]);
+            if (matchedIds.length === 0) return res.json({ products: [], totalCount: 0, facets: null });
 
-        // B. Postgres Fallback (ignore generic 'sj10' prefix when other tokens exist)
-        const effectiveTokens = tokens.filter(t => t !== 'sj10');
-        const pgTokens = effectiveTokens.length > 0 ? effectiveTokens : tokens;
-        if (matchedIds.length === 0 && db.oracle && pgTokens.length > 0) {
-            try {
-                const pgConditions = pgTokens.map((_, idx) => `LOWER(REPLACE(title, '-', ' ')) ILIKE $${idx + 1}`);
-                const pgParams = pgTokens.map(t => `%${t}%`);
-                const pgSql = `
-                    SELECT id FROM products
-                    WHERE status = 'in_stock' AND (${pgConditions.map((cond, idx) => `(${cond} OR LOWER(sku) ILIKE $${idx + 1})`).join(' OR ')})
-                    LIMIT 400
-                `;
-                const pgRes = await db.oracle.query(pgSql, pgParams);
-                matchedIds = (pgRes.rows || []).map(r => String(r.id).trim().toLowerCase());
-                console.log(`🟢 [POSTGRES FALLBACK] Found ${matchedIds.length} matches.`);
-            } catch (pgErr) {
-                console.error("Postgres Tokenizer Error:", pgErr.message);
-            }
+            // Lightweight Oracle ranking query
+            const cappedIds = matchedIds.slice(0, 400);
+            const placeholders = cappedIds.map((_, i) => `$${i + 1}`).join(',');
+            const lightRes = await db.oracle.query(
+                `SELECT id, title, price, discounted_price, views, supplier_id, category_id FROM products WHERE id IN (${placeholders}) AND status = 'in_stock'`,
+                cappedIds
+            ).catch(() => ({ rows: [] }));
+            const lightRows = lightRes.rows || [];
+            if (lightRows.length === 0) return res.json({ products: [], totalCount: 0, facets: null });
+
+            const exactIds = lightRows.map((p) => String(p.id).trim());
+            const supIds = [...new Set(lightRows.map((p) => String(p.supplier_id || '').trim()).filter(Boolean))];
+
+            // Indexed parallel TiDB queries (NO LOWER(TRIM())!) + Redis hmGet views
+            const reviewMap = new Map();
+            const favMap = new Map();
+            const followersMap = new Map();
+            const [, , , viewBuf] = await Promise.all([
+                db.reviews ? db.reviews.query('SELECT product_id, avg_rating, review_count FROM product_ratings WHERE product_id IN (?)', [exactIds])
+                    .then(([r]) => (r || []).forEach((x) => reviewMap.set(String(x.product_id).trim().toLowerCase(), x))).catch(() => {}) : Promise.resolve(),
+                (db.db_social || db.social) ? (db.db_social || db.social).query('SELECT product_id, COUNT(*) AS c FROM product_favorites WHERE product_id IN (?) GROUP BY product_id', [exactIds])
+                    .then(([f]) => (f || []).forEach((x) => favMap.set(String(x.product_id).trim().toLowerCase(), parseInt(x.c || 0, 10)))).catch(() => {}) : Promise.resolve(),
+                (db.suppliers && supIds.length > 0) ? db.suppliers.query('SELECT id, followers_count FROM suppliers WHERE id IN (?)', [supIds])
+                    .then(([s]) => (s || []).forEach((x) => followersMap.set(String(x.id).trim().toLowerCase(), parseInt(x.followers_count || 0, 10)))).catch(() => {}) : Promise.resolve(),
+                getHmGetViews(redis, exactIds)
+            ]);
+
+            const candidates = lightRows.map((p) => {
+                const pidRaw = String(p.id).trim();
+                const pidLow = pidRaw.toLowerCase();
+                const sidLow = String(p.supplier_id || '').trim().toLowerCase();
+                const cid = String(p.category_id || '').trim();
+                const catInfo = catById.get(cid);
+                const titleLow = String(p.title || '').toLowerCase();
+                const catTextLow = catInfo ? catInfo.fullName.toLowerCase() : '';
+                const rData = reviewMap.get(pidLow);
+                const priceVal = parseFloat(p.price || 0);
+                const discVal = parseFloat(p.discounted_price || priceVal);
+                const hasPriceCut = priceVal > 0 && discVal > 0 && discVal < priceVal;
+                const discountPct = hasPriceCut ? Math.round(((priceVal - discVal) / priceVal) * 100) : 0;
+
+                // Core-Noun (+2000) > Gender Fit (+300 / -900) > Extra Modifier (+100)
+                let coreScore = 0;
+                for (const tk of coreTokens) {
+                    if (hasWholeWord(titleLow, tk) || coreCatIds.has(cid)) coreScore += 2000;
+                }
+                let modScore = 0;
+                for (const tk of modifierTokens) {
+                    if (hasWholeWord(titleLow, tk)) modScore += 100;
+                }
+                const gScore = checkGenderFit(titleLow + ' ' + catTextLow, gender);
+
+                return {
+                    id: pidRaw,
+                    cid,
+                    rel: coreScore + modScore + gScore,
+                    is_promoted: promotedSet.has(pidLow),
+                    review_count: rData ? parseInt(rData.review_count || 0, 10) : 0,
+                    is_discounted: discountNameMap.has(pidLow) || hasPriceCut,
+                    discount_pct: discountPct,
+                    favorites: favMap.get(pidLow) || 0,
+                    followers_count: followersMap.get(sidLow) || 0,
+                    views: parseInt(p.views || 0, 10) + parseInt(viewBuf[pidRaw] || 0, 10)
+                };
+            });
+
+            // Sort: Relevance (Core-Noun + Gender + Category) -> Promoted (active/paid) -> Most Reviewed -> Discounted -> Popular
+            candidates.sort((a, b) => {
+                if (Math.abs(b.rel - a.rel) >= 250) return b.rel - a.rel;
+                if (b.is_promoted !== a.is_promoted) return (b.is_promoted ? 1 : 0) - (a.is_promoted ? 1 : 0);
+                if (b.review_count !== a.review_count) return b.review_count - a.review_count;
+                if (b.is_discounted !== a.is_discounted) return (b.is_discounted ? 1 : 0) - (a.is_discounted ? 1 : 0);
+                if (b.discount_pct !== a.discount_pct) return b.discount_pct - a.discount_pct;
+                if (b.favorites !== a.favorites) return b.favorites - a.favorites;
+                if (b.followers_count !== a.followers_count) return b.followers_count - a.followers_count;
+                return b.views - a.views;
+            });
+
+            finalSortedCandidates = candidates.slice(0, 280).map((c) => ({
+                id: c.id, cid: c.cid, review_count: c.review_count, favorites: c.favorites, is_promoted: c.is_promoted
+            }));
+            redis.setEx(sortedCacheKey, 900, JSON.stringify(finalSortedCandidates)).catch(() => {});
         }
 
-        if (matchedIds.length === 0) {
-            return res.json({ products: [], totalCount: 0, facets: null });
+        // 5. ID-Level Pagination (only 40 items fetched in full!)
+        const paginatedCandidates = finalSortedCandidates.slice(offset, offset + limit);
+        const paginatedIds = paginatedCandidates.map((c) => c.id);
+        if (paginatedIds.length === 0) return res.json({ products: [], totalCount: finalSortedCandidates.length, facets: null });
+
+        const rawProducts = await getProductsFromOracleByIds(paginatedIds);
+        const pageSupIds = [...new Set(rawProducts.map((p) => String(p.supplier_id || '').trim()).filter(Boolean))];
+        const pageDiscountMap = new Map();
+        for (const p of rawProducts) {
+            const dName = discountNameMap.get(String(p.id).trim().toLowerCase());
+            if (dName) pageDiscountMap.set(String(p.id).trim(), dName);
         }
-
-        // 4. LIGHTWEIGHT ORACLE FETCH (ONLY ranking columns -> ~92% less DB transfer!)
-        const cappedIds = [...new Set(matchedIds)].slice(0, 400);
-        const rankPlaceholders = cappedIds.map((_, i) => `$${i + 1}`).join(',');
-        const lightRes = await db.oracle.query(
-            `SELECT id, title, price, discounted_price, views, supplier_id FROM products WHERE id IN (${rankPlaceholders}) AND status = 'in_stock'`,
-            cappedIds
-        ).catch(() => ({ rows: [] }));
-        const lightweightProducts = lightRes.rows || [];
-
-        if (lightweightProducts.length === 0) {
-            return res.json({ products: [], totalCount: 0, facets: null });
-        }
-
-        const pIdsNormalized = lightweightProducts.map(p => String(p.id).trim().toLowerCase());
-        const supplierIdsList = [...new Set(lightweightProducts.map(p => String(p.supplier_id || '').trim().toLowerCase()))].filter(Boolean);
-
-        // 5. PARALLEL METRICS BATCH (Reviews + Favorites + Supplier Followers)
-        const reviewMap = new Map();
-        const favMap = new Map();
-        const supplierFollowersMap = new Map();
-
+        const viewBufferPage = await getHmGetViews(redis, paginatedIds);
+        const pageRatingMap = new Map();
+        const pageSupMap = new Map();
         await Promise.all([
-            db.reviews ? db.reviews.query("SELECT LOWER(TRIM(product_id)) as pid, avg_rating, review_count FROM product_ratings WHERE LOWER(TRIM(product_id)) IN (?)", [pIdsNormalized])
-                .then(([ratings]) => (ratings || []).forEach(r => reviewMap.set(String(r.pid), r)))
-                .catch(() => {}) : Promise.resolve(),
-
-            (db.db_social || db.social) ? (db.db_social || db.social).query("SELECT LOWER(TRIM(product_id)) as pid, COUNT(*) as c FROM product_favorites WHERE LOWER(TRIM(product_id)) IN (?) GROUP BY product_id", [pIdsNormalized])
-                .then(([fCounts]) => (fCounts || []).forEach(f => favMap.set(String(f.pid), parseInt(f.c || 0))))
-                .catch(() => {}) : Promise.resolve(),
-
-            db.suppliers && supplierIdsList.length > 0 ? db.suppliers.query("SELECT LOWER(TRIM(id)) as sid, followers_count FROM suppliers WHERE LOWER(TRIM(id)) IN (?)", [supplierIdsList])
-                .then(([sups]) => (sups || []).forEach(sup => supplierFollowersMap.set(String(sup.sid), parseInt(sup.followers_count || 0))))
-                .catch(() => {}) : Promise.resolve()
+            db.reviews ? db.reviews.query('SELECT product_id, avg_rating, review_count FROM product_ratings WHERE product_id IN (?)', [paginatedIds])
+                .then(([r]) => (r || []).forEach((x) => pageRatingMap.set(String(x.product_id).trim(), x))).catch(() => {}) : Promise.resolve(),
+            (db.suppliers && pageSupIds.length > 0) ? db.suppliers.query('SELECT id, verified_status, city, brand_name FROM suppliers WHERE id IN (?)', [pageSupIds])
+                .then(([s]) => (s || []).forEach((x) => pageSupMap.set(String(x.id).trim(), x))).catch(() => {}) : Promise.resolve()
         ]);
 
-        // 6. ATTACH RANKING METRICS
-        const totalTokens = pgTokens.length;
-        const candidates = lightweightProducts.map(p => {
-            const pid = String(p.id).trim().toLowerCase();
-            const sid = String(p.supplier_id || '').trim().toLowerCase();
-            const rData = reviewMap.get(pid);
-            const priceVal = parseFloat(p.price || 0);
-            const discVal = parseFloat(p.discounted_price || priceVal);
-            const hasPriceCut = priceVal > 0 && discVal > 0 && discVal < priceVal;
-            const discountPct = hasPriceCut ? Math.round(((priceVal - discVal) / priceVal) * 100) : 0;
-            const matchScore = calculateMatchScore(p.title, pgTokens);
-
-            return {
-                id: p.id,
-                is_promoted: promotedSet.has(pid),
-                match_score: matchScore,
-                is_full_match: totalTokens <= 1 || matchScore >= totalTokens,
-                review_count: rData ? parseInt(rData.review_count || 0) : 0,
-                is_discounted: discountSet.has(pid) || hasPriceCut,
-                discount_pct: discountPct,
-                favorites: favMap.get(pid) || 0,
-                followers_count: supplierFollowersMap.get(sid) || 0,
-                views: parseInt(p.views || 0)
-            };
+        const enrichedProducts = await constructProductCards(rawProducts, {
+            supplierMap: pageSupMap,
+            ratingMap: pageRatingMap,
+            discountNameMap: pageDiscountMap,
+            viewBuffer: viewBufferPage
         });
 
-        // 7. STRICT PRIORITY ORDER:
-        //    (Multi-word full match guard) -> Promoted -> Most Reviewed -> Discounted (% OFF) -> Popular (Favorites -> Followers -> Views)
-        candidates.sort((a, b) => {
-            if (b.is_full_match !== a.is_full_match) return (b.is_full_match ? 1 : 0) - (a.is_full_match ? 1 : 0);
-            if (b.is_promoted !== a.is_promoted) return (b.is_promoted ? 1 : 0) - (a.is_promoted ? 1 : 0);
-            if (b.review_count !== a.review_count) return b.review_count - a.review_count;
-            if (b.is_discounted !== a.is_discounted) return (b.is_discounted ? 1 : 0) - (a.is_discounted ? 1 : 0);
-            if (b.discount_pct !== a.discount_pct) return b.discount_pct - a.discount_pct;
-            if (b.favorites !== a.favorites) return b.favorites - a.favorites;
-            if (b.followers_count !== a.followers_count) return b.followers_count - a.followers_count;
-            return b.views - a.views;
-        });
+        const idOrderMap = new Map(paginatedIds.map((id, idx) => [String(id).toLowerCase(), idx]));
+        const candInfoMap = new Map(paginatedCandidates.map((c) => [String(c.id).toLowerCase(), c]));
+        enrichedProducts.sort((a, b) => (idOrderMap.get(String(a.id).toLowerCase()) ?? 0) - (idOrderMap.get(String(b.id).toLowerCase()) ?? 0));
 
-        const finalSortedCandidates = candidates;
-
-        // 8. ID-LEVEL PAGINATION
-        const paginatedCandidates = finalSortedCandidates.slice(offset, offset + limit);
-        const paginatedIds = paginatedCandidates.map(c => String(c.id).trim().toLowerCase());
-
-        if (paginatedIds.length === 0) {
-            return res.json({ products: [], totalCount: finalSortedCandidates.length, facets: null });
-        }
-
-        // 9. FETCH FULL DETAILS ONLY FOR THE PAGINATED CHUNK (40 items)
-        const rawProducts = await getProductsFromOracleByIds(paginatedIds);
-        let enrichedProducts = await constructProductCards(rawProducts);
-
-        // Maintain exact order of sorted candidates
-        const idOrderMap = new Map(paginatedIds.map((id, index) => [id, index]));
-        enrichedProducts.sort((a, b) => {
-            const orderA = idOrderMap.get(String(a.id).trim().toLowerCase());
-            const orderB = idOrderMap.get(String(b.id).trim().toLowerCase());
-            return (orderA ?? 0) - (orderB ?? 0);
-        });
-
-        // Calculate dynamic facets and attach final parameters
-        let minPrice = Infinity;
-        let maxPrice = 0;
-        const categoryCountMap = new Map();
-
-        enrichedProducts.forEach(p => {
-            const pId = String(p.id).trim().toLowerCase();
-            const candidateInfo = paginatedCandidates.find(c => String(c.id).trim().toLowerCase() === pId);
-            
-            if (candidateInfo) {
-                p.review_count = candidateInfo.review_count;
-                p.favorites = candidateInfo.favorites;
-                p.is_promoted = candidateInfo.is_promoted;
+        let minPrice = Infinity; let maxPrice = 0;
+        const catCountMap = new Map();
+        for (const p of enrichedProducts) {
+            const cInfo = candInfoMap.get(String(p.id).toLowerCase());
+            if (cInfo) {
+                p.review_count = cInfo.review_count;
+                p.favorites = cInfo.favorites;
+                p.is_promoted = cInfo.is_promoted;
+                const catName = catById.get(cInfo.cid)?.name;
+                if (catName) catCountMap.set(catName, (catCountMap.get(catName) || 0) + 1);
             }
-
             const itemPrice = p.discounted_price || p.price || 0;
             if (itemPrice > 0 && itemPrice < minPrice) minPrice = itemPrice;
             if (itemPrice > maxPrice) maxPrice = itemPrice;
+        }
 
-            if (p.category_info?.name) {
-                const cName = p.category_info.name;
-                categoryCountMap.set(cName, (categoryCountMap.get(cName) || 0) + 1);
-            }
-        });
-
-        const topCategories = Array.from(categoryCountMap.entries())
-            .map(([name, count]) => ({ name, count }))
-            .sort((a, b) => b.count - a.count)
-            .slice(0, 5);
-
-        const responseData = { 
-            products: enrichedProducts, 
+        const responseData = {
+            products: enrichedProducts,
             totalCount: finalSortedCandidates.length,
             facets: {
                 minPrice: minPrice === Infinity ? 0 : minPrice,
-                maxPrice: maxPrice,
-                categories: topCategories
+                maxPrice,
+                categories: Array.from(catCountMap.entries()).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count).slice(0, 5)
             }
         };
 
-        // Cache response
-        try { await redis.setEx(cacheKey, 1800, JSON.stringify(responseData)); } catch (rErr) {}
-        if (page === 1 && typeof saveSearchKeyword === 'function') {
-            saveSearchKeyword(rawCleanQ, responseData.totalCount);
-        }
-
-        console.log(`🎯 [SEARCH COMPLETED] Matches: ${finalSortedCandidates.length} | Displaying Page ${page} (${enrichedProducts.length} items)`);
-        console.log(`============================================\n`);
-
+        redis.setEx(pageCacheKey, 1800, JSON.stringify(responseData)).catch(() => {});
+        if (page === 1 && typeof saveSearchKeyword === 'function') saveSearchKeyword(rawCleanQ, responseData.totalCount);
         res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
-        res.json(responseData);
-
+        return res.json(responseData);
     } catch (e) {
-        console.error("🔴 Search Error:", e.message);
-        res.status(500).json({ products: [], totalCount: 0, facets: null });
+        console.error('Search V21 Error:', e.message);
+        return res.status(500).json({ products: [], totalCount: 0, facets: null });
     }
 };
 /* ======================================================

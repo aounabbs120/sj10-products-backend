@@ -34,7 +34,7 @@ app.use('/api/analytics', (req, res, next) => {
 // 🛡️ 1. AUTOMATED DYNAMIC IP BANNING SYSTEM (Memory-Based)
 // ==========================================================
 const bannedIPs = new Map();
-const TRUSTED_SERVER_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '129.154.42.80', '129.159.225.126', '129.159.235.244', '129.159.238.68', '140.245.212.0']); // Stores banned IPs and unban timestamps
+const TRUSTED_SERVER_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '129.154.42.80', '129.159.225.126', '129.159.235.244', '129.159.238.68', '140.245.212.0', '140.245.7.133']); // Stores banned IPs and unban timestamps
 
 // Clean up expired bans every 30 minutes to free memory
 setInterval(() => {
