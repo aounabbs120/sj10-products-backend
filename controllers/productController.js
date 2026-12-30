@@ -44,11 +44,15 @@ const cleanProductSlugBackend = (rawSlug, sku, fallbackId) => {
 
 // --- SEO HELPER: Allow real Pakistani search queries, block ONLY bot/junk spam ---
 const JUNK_KW_PATTERNS = [
-    /^https?:/i, /site:/i, /www\./i, /welcome to our/i, /pack of and/i,
-    /in full body/i, /latest and stylish/i, /2025 new home/i,
+    /^https?:/i, /site:/i, /www\./i, /120jhccz|120fuke|southjerseyeye|fridaynightglory|backneckandjoint/i,
+    /welcome to our/i, /pack of and/i, /in full body/i, /latest and stylish/i, /2025 new home/i,
+    /^where to buy\b/i, /\bnear me$/i,
+    /\bequipment for (short|left handed|bodybuilders|athletes|runners|commuters|side sleepers|high schoolers|families|teens|retirees|fitness|parents|teachers|nurses|streamers|preschoolers|engineers)/i,
+    /^best [a-z\s]{2,28} for (short|left handed|bodybuilders|athletes|runners|engineers|preschoolers|retirees|side sleepers|high schoolers)/i,
+    /\b(wholesale revitalization|flawless pigsty|boring rain|jolly executive|hulking secretary|shivering julienne|snotty shock|slay tenth|shake tenth|weep polyester|moor undershirt|flee zipper)\b/i,
     /[\u3040-\u30ff\u4e00-\u9faf]/, /[<>{}]/
 ];
-const JUNK_KW_EXACT = new Set(['product', 'products', 'price', 'item', 'items', 'gift', 'joint', 'rack', 'ring', 'acrylic', 'briefs', 'wifi', 'or', 'sr']);
+const JUNK_KW_EXACT = new Set(['product', 'products', 'price', 'pricing', 'item', 'items', 'gift', 'joint', 'rack', 'ring', 'acrylic', 'briefs', 'wifi', 'or', 'sr', 'photo', 'pictures']);
 const isCleanSearchKeyword = (rawKw) => {
     const kw = String(rawKw || '').trim().toLowerCase().replace(/\s+/g, ' ');
     if (kw.length < 3 || kw.length > 60) return false;
@@ -192,7 +196,7 @@ const constructProductCards = async (rawProducts, preloaded = {}) => {
             return {
                 id: p.id,
                 title: p.title,
-                slug: p.slug,
+                slug: cleanProductSlugBackend(p.slug, null, p.id),
                 sku: p.sku || 'N/A',
                 price: parseFloat(p.price || 0),
                 discounted_price: parseFloat(p.discounted_price || p.price || 0),
@@ -1083,7 +1087,7 @@ const [varRes, supRes, revRes, relRes, catRes, promotedRes, favCountRes, discoun
 
         await redis.hIncrBy('product_views_buffer', String(product.id), 1);
 
-        res.setHeader('Cache-Control', CACHE_HEADER);
+        res.setHeader('Cache-Control', isOosPdp ? 'public, max-age=300' : CACHE_HEADER);
         res.json(response);
 
     } catch (e) {
@@ -1511,7 +1515,7 @@ exports.getGoogleShoppingProducts = async (req, res) => {
     }
 };
 exports.getGoogleShoppingMasterFeed = async (req, res) => {
-  const cacheKey = "google_shopping_xml_master_v3";
+  const cacheKey = "google_shopping_xml_master_v4";
   try {
     // 1. Check Redis First
     const cachedXml = await redis.get(cacheKey);
@@ -1537,7 +1541,8 @@ exports.getGoogleShoppingMasterFeed = async (req, res) => {
         try {
             if (p.image_urls) {
                 const arr = typeof p.image_urls === 'string' ? JSON.parse(p.image_urls) : p.image_urls;
-                if(Array.isArray(arr) && arr.length > 0) imageUrl = arr[0];
+                if (Array.isArray(arr) && arr.length > 0) { const fp = arr.find((u) => typeof u === 'string' && u.trim() && !/\.(mp4|webm|mov)(\?|$)/i.test(u)); if (fp) imageUrl = fp; }
+            if (imageUrl && !String(imageUrl).startsWith('http')) imageUrl = 'https://media.sj10.pk/' + String(imageUrl).replace(/^\/+/, '');
             }
         } catch(e) {}
 
@@ -1677,7 +1682,7 @@ exports.getProductCards = async (req, res) => {
             return {
                 id: p.id,
                 t: p.title,               // title
-                s: p.slug,                // slug
+                s: cleanProductSlugBackend(p.slug, null, p.id), // slug
                 sku: p.sku || 'N/A',      // sku
                 p: parseFloat(p.price),   // price
                 dp: parseFloat(p.discounted_price || p.price), // discounted price
@@ -1899,7 +1904,7 @@ exports.getSearchSitemapChunk = async (req, res) => {
     const page = parseInt(rawPage, 10) || 1;
     const limit = 1000;
     const offset = (page - 1) * limit;
-    const cacheKey = `google_search_sitemap_chunk_v14_page_${page}`;
+    const cacheKey = `google_search_sitemap_chunk_v15_page_${page}`;
 
     try {
         const cachedXml = await redis.get(cacheKey).catch(() => null);
@@ -1913,7 +1918,7 @@ exports.getSearchSitemapChunk = async (req, res) => {
         const R2_URL = process.env.CF_PUBLIC_URL || 'https://media.sj10.pk';
 
         // 1. Fetch keywords + 1 cached pool of popular products (1 DB hit instead of 1,000 sequential ILIKE queries!)
-        const poolCacheKey = 'sitemap_prod_img_pool_v2';
+        const poolCacheKey = 'sitemap_prod_img_pool_v3';
         const getProdPool = async () => {
             try {
                 const cPool = await redis.get(poolCacheKey);
@@ -1927,10 +1932,10 @@ exports.getSearchSitemapChunk = async (req, res) => {
                 if (!rawImg && p.image_urls) {
                     try {
                         const arr = typeof p.image_urls === 'string' ? JSON.parse(p.image_urls) : p.image_urls;
-                        if (Array.isArray(arr) && arr[0]) rawImg = arr[0];
+                        if (Array.isArray(arr)) { const firstPic = arr.find((u) => typeof u === 'string' && u.trim() && !/\.(mp4|webm|mov)(\?|$)/i.test(u)); if (firstPic) rawImg = firstPic; }
                     } catch (_) {}
                 }
-                let imgUrl = `${BASE_URL}/logo.png`;
+                let imgUrl = `${BASE_URL}/sj10-logo-512.png`;
                 if (rawImg) {
                     if (rawImg.startsWith('http')) imgUrl = rawImg;
                     else if (rawImg.startsWith('/')) imgUrl = `${BASE_URL}${rawImg}`;
@@ -1982,7 +1987,7 @@ exports.getSearchSitemapChunk = async (req, res) => {
             for (const w of kwWords) {
                 if (wordIndex.has(w)) { matched = wordIndex.get(w); break; }
             }
-            const imageUrl = matched ? matched.img : `${BASE_URL}/logo.png`;
+            const imageUrl = matched ? matched.img : `${BASE_URL}/sj10-logo-512.png`;
             const imageTitle = matched ? matched.t : `${cleanKw} Online Shopping in Pakistan SJ10`;
 
             chunks.push(

@@ -1,76 +1,93 @@
-// Batch 3 (Cleanup): Remove unused Cloudinary resize branch from ProductCards + ensure merchant.tsv uses buildProductSlug
-// Run inside: sj10-shoping-main -> node gg.cjs
+// Backend Batch 2 (Exact Match for your productController.js): Stronger Bot Filter + Sitemap/Feed MP4 Fix + Clean Card Slugs + OOS Cache Header
+// Run inside: sj10-products-backend vercel -> node gg.cjs
 
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 
-const ROOT = process.cwd();
-if (!fs.existsSync(path.join(ROOT, 'src', 'app', 'layout.tsx'))) {
-  console.error('[ERROR] Yeh script sj10-shoping-main folder ke andar chalayein!');
-  process.exit(1);
-}
+const rel = ['controllers/productController.js', 'productController.js', 'src/controllers/productController.js']
+  .find((p) => fs.existsSync(path.join(process.cwd(), p)));
+if (!rel) { console.error('[ERROR] productController.js nahi mili!'); process.exit(1); }
 
-const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-const backupRoot = path.join(ROOT, '_seo_backups');
-const backupName = 'batch3_' + stamp;
-const backupDir = path.join(backupRoot, backupName);
-fs.mkdirSync(backupDir, { recursive: true });
+const full = path.join(process.cwd(), rel);
+const orig = fs.readFileSync(full, 'utf8').replace(/\r\n/g, '\n');
 
-const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
-const manifest = { createdAt: new Date().toISOString(), backupDir: backupName, files: [], createdFiles: [] };
+const bakDir = path.join(process.cwd(), '_seo_backups', 'backend_batch2_' + Date.now());
+fs.mkdirSync(bakDir, { recursive: true });
+fs.writeFileSync(path.join(bakDir, path.basename(rel)), orig, 'utf8');
 
-function patchFile(rel, fn) {
-  const full = path.join(ROOT, rel);
-  if (!fs.existsSync(full)) return console.log('  [MISS]    ' + rel);
-  const origBuf = fs.readFileSync(full);
-  const orig = origBuf.toString('utf8').replace(/\r\n/g, '\n');
-  const next = fn(orig);
-  if (next !== orig) {
-    const dest = path.join(backupDir, rel);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, origBuf);
-    manifest.files.push({ rel, bytes: origBuf.length, sha256: sha256(origBuf) });
-    fs.writeFileSync(full, next, 'utf8');
-    console.log('  [PATCHED] ' + rel);
-  } else {
-    console.log('  [OK]      ' + rel + ' (already clean)');
-  }
-}
+let s = orig;
+let count = 0;
+const apply = (label, fn) => {
+  const next = fn(s);
+  if (next !== s) { s = next; count++; console.log('  [OK]   ' + label); }
+  else { console.log('  [SKIP] ' + label); }
+};
 
-console.log('=======================================================');
-console.log('  SJ10 SEO BATCH 3 (CLEANUP - R2 PURE WEBP)');
-console.log('=======================================================');
-
-// 1. Remove unused Cloudinary branch from ProductCard & ProductCardLite (R2 WebP already compressed!)
-for (const rel of ['src/components/ProductCard.tsx', 'src/components/ProductCardLite.tsx']) {
-  patchFile(rel, (s) => {
-    return s.replace(
-      "  if (!path.startsWith('http') && !path.startsWith('/')) {\n    url = R2_DOMAIN + '/' + path;\n  } else if (url.includes('cloudinary.com') && url.includes('/upload/') && !url.includes('/upload/w_')) {\n    url = url.replace('/upload/', '/upload/w_400,c_limit,q_auto:eco,f_webp/');\n  }\n  return url;",
-      "  if (!path.startsWith('http') && !path.startsWith('/')) {\n    url = R2_DOMAIN + '/' + path;\n  }\n  return url;"
-    );
-  });
-}
-
-// 2. Verify/clean merchant.tsv/route.ts (double-URL proof)
-patchFile('src/app/feed/merchant.tsv/route.ts', (s) => {
-  if (!s.includes('buildProductSlug')) {
-    s = s.replace(
-      "import { NextRequest } from 'next/server';",
-      "import { NextRequest } from 'next/server';\nimport { buildProductSlug } from '@/lib/productPricing';"
-    );
-  }
-  s = s.replace(
-    /let slug = String\(p\.link \|\| p\.slug \|\| ''\);\s*\n\s*if \(p\.sku && slug && !slug\.toLowerCase\(\)\.endsWith\(String\(p\.sku\)\.toLowerCase\(\)\)\) \{\s*\n\s*slug = slug \+ '-' \+ p\.sku;\s*\n\s*\}/,
-    "const slug = buildProductSlug(p.slug || p.link, p.sku, p.id);"
-  );
-  return s;
+// 1. Upgraded bot/spam search query filter
+apply('Upgrade JUNK_KW_PATTERNS + JUNK_KW_EXACT', (txt) => {
+  const re = /const JUNK_KW_PATTERNS = \[[\s\S]*?\];\s*\nconst JUNK_KW_EXACT = new Set\([^;]*\);/;
+  const rep = [
+    'const JUNK_KW_PATTERNS = [',
+    '    /^https?:/i, /site:/i, /www\\./i, /120jhccz|120fuke|southjerseyeye|fridaynightglory|backneckandjoint/i,',
+    '    /welcome to our/i, /pack of and/i, /in full body/i, /latest and stylish/i, /2025 new home/i,',
+    '    /^where to buy\\b/i, /\\bnear me$/i,',
+    '    /\\bequipment for (short|left handed|bodybuilders|athletes|runners|commuters|side sleepers|high schoolers|families|teens|retirees|fitness|parents|teachers|nurses|streamers|preschoolers|engineers)/i,',
+    '    /^best [a-z\\s]{2,28} for (short|left handed|bodybuilders|athletes|runners|engineers|preschoolers|retirees|side sleepers|high schoolers)/i,',
+    '    /\\b(wholesale revitalization|flawless pigsty|boring rain|jolly executive|hulking secretary|shivering julienne|snotty shock|slay tenth|shake tenth|weep polyester|moor undershirt|flee zipper)\\b/i,',
+    '    /[\\u3040-\\u30ff\\u4e00-\\u9faf]/, /[<>{}]/',
+    '];',
+    "const JUNK_KW_EXACT = new Set(['product', 'products', 'price', 'pricing', 'item', 'items', 'gift', 'joint', 'rack', 'ring', 'acrylic', 'briefs', 'wifi', 'or', 'sr', 'photo', 'pictures']);"
+  ].join('\n');
+  return txt.replace(re, rep);
 });
 
-fs.writeFileSync(path.join(backupDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
-fs.writeFileSync(path.join(backupRoot, 'latest.txt'), backupName, 'utf8');
+// 2. Bump search sitemap chunk cache key v14 -> v15 + skip .mp4 in image pool + crisp logo fallback
+apply('Bump search sitemap chunk cache key v14 -> v15', (txt) =>
+  txt.replace('google_search_sitemap_chunk_v14_page_', 'google_search_sitemap_chunk_v15_page_')
+);
 
-console.log('\n=======================================================');
-console.log('  BATCH 3 COMPLETE! Backup: _seo_backups/' + backupName);
-console.log('  Rollback: node restore_seo.cjs');
-console.log('=======================================================');
+apply('Bump image pool cache v2 -> v3 & skip .mp4 videos in search sitemap', (txt) => {
+  txt = txt.replace("const poolCacheKey = 'sitemap_prod_img_pool_v2';", "const poolCacheKey = 'sitemap_prod_img_pool_v3';");
+  txt = txt.replace(
+    'if (Array.isArray(arr) && arr[0]) rawImg = arr[0];',
+    "if (Array.isArray(arr)) { const firstPic = arr.find((u) => typeof u === 'string' && u.trim() && !/\\.(mp4|webm|mov)(\\?|$)/i.test(u)); if (firstPic) rawImg = firstPic; }"
+  );
+  txt = txt.replaceAll('${BASE_URL}/logo.png', '${BASE_URL}/sj10-logo-512.png');
+  return txt;
+});
+
+// 3. Fix getGoogleShoppingMasterFeed: skip .mp4 + ensure absolute R2 URL + bump cache v3 -> v4
+apply('Fix Master XML Feed .mp4 skip + absolute R2 URL + cache v3 -> v4', (txt) => {
+  txt = txt.replace('const cacheKey = "google_shopping_xml_master_v3";', 'const cacheKey = "google_shopping_xml_master_v4";');
+  return txt.replace(
+    'if(Array.isArray(arr) && arr.length > 0) imageUrl = arr[0];',
+    "if (Array.isArray(arr) && arr.length > 0) { const fp = arr.find((u) => typeof u === 'string' && u.trim() && !/\\.(mp4|webm|mov)(\\?|$)/i.test(u)); if (fp) imageUrl = fp; }\n            if (imageUrl && !String(imageUrl).startsWith('http')) imageUrl = 'https://media.sj10.pk/' + String(imageUrl).replace(/^\\/+/, '');"
+  );
+});
+
+// 4. Clean slug inside constructProductCards & getProductCards (extra double-URL guard)
+apply('Sanitize slug in constructProductCards', (txt) =>
+  txt.replace(
+    '                title: p.title,\n                slug: p.slug,\n                sku: p.sku || \'N/A\',',
+    '                title: p.title,\n                slug: cleanProductSlugBackend(p.slug, null, p.id),\n                sku: p.sku || \'N/A\','
+  )
+);
+
+apply('Sanitize slug in getProductCards', (txt) =>
+  txt.replace(
+    '                s: p.slug,                // slug',
+    '                s: cleanProductSlugBackend(p.slug, null, p.id), // slug'
+  )
+);
+
+// 5. Fix OOS Cache-Control header on cache-miss in getProductBySlug
+apply('Fix OOS Cache-Control header in getProductBySlug', (txt) =>
+  txt.replace(
+    "        await redis.hIncrBy('product_views_buffer', String(product.id), 1);\n\n        res.setHeader('Cache-Control', CACHE_HEADER);\n        res.json(response);",
+    "        await redis.hIncrBy('product_views_buffer', String(product.id), 1);\n\n        res.setHeader('Cache-Control', isOosPdp ? 'public, max-age=300' : CACHE_HEADER);\n        res.json(response);"
+  )
+);
+
+fs.writeFileSync(full, s, 'utf8');
+console.log('\n✅ Backend Batch 2 DONE! (' + count + ' updates) | Backup:', bakDir);
+console.log('Syntax check: node --check ' + rel);
