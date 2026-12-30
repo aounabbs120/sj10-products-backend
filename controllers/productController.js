@@ -26,12 +26,52 @@ const parseProduct = (p) => {
     return p;
 };
 
+const IN_STOCK_CLAUSE = "status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0";
+
+// Drops any row that is out_of_stock, quantity <= 0, deleted, OR has variants where ALL variants have stock <= 0
+const filterAvailableProducts = async (rows) => {
+    if (!Array.isArray(rows) || rows.length === 0) return [];
+
+    const alive = rows.filter((p) => {
+        if (!p) return false;
+        const st = String(p.status || 'in_stock').toLowerCase().trim();
+        if (st !== 'in_stock') return false;
+        if (p.quantity !== undefined && p.quantity !== null && Number(p.quantity) <= 0) return false;
+        if (p.is_deleted !== undefined && Number(p.is_deleted) === 1) return false;
+        return true;
+    });
+    if (alive.length === 0 || !db.oracle) return alive;
+
+    try {
+        const ids = [...new Set(alive.map((p) => String(p.id).trim()).filter(Boolean))];
+        if (ids.length === 0) return alive;
+        const ph = ids.map((_, i) => `${i + 1}`).join(',');
+        const vRes = await db.oracle.query(
+            `SELECT product_id, MAX(COALESCE(stock, 0)) AS max_stock FROM variants WHERE product_id IN (${ph}) GROUP BY product_id`,
+            ids
+        );
+        const allOutVariantSet = new Set();
+        for (const r of (vRes.rows || [])) {
+            if (parseInt(r.max_stock || 0, 10) <= 0) {
+                allOutVariantSet.add(String(r.product_id).trim());
+            }
+        }
+        if (allOutVariantSet.size === 0) return alive;
+        return alive.filter((p) => !allOutVariantSet.has(String(p.id).trim()));
+    } catch (e) {
+        return alive;
+    }
+};
+
 const getProductsFromOracleByIds = async (ids) => {
     if (!ids || ids.length === 0) return [];
     try {
-        const placeholders = ids.map((_, i) => `$${i + 1}`).join(',');
-        const res = await db.oracle.query(`SELECT * FROM products WHERE id IN (${placeholders})`, ids);
-        return res.rows;
+        const placeholders = ids.map((_, i) => `${i + 1}`).join(',');
+        const res = await db.oracle.query(
+            `SELECT * FROM products WHERE id IN (${placeholders}) AND ${IN_STOCK_CLAUSE}`,
+            ids
+        );
+        return await filterAvailableProducts(res.rows || []);
     } catch (error) {
         console.error("Oracle Fetch Error:", error.message);
         return [];
@@ -249,8 +289,8 @@ exports.getSearchResults = async (req, res) => {
 
         const rawCleanQ = q.trim().toLowerCase();
         const cacheSlug = rawCleanQ.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'q';
-        const pageCacheKey = `search_results_v21_${cacheSlug}_p${page}_l${limit}`;
-        const sortedCacheKey = `search_sorted_v21_${cacheSlug}`;
+        const pageCacheKey = `search_results_v22_${cacheSlug}_p${page}_l${limit}`;
+        const sortedCacheKey = `search_sorted_v22_${cacheSlug}`;
 
         // 1. Check Full Page Redis Cache
         try {
@@ -269,7 +309,7 @@ exports.getSearchResults = async (req, res) => {
             const normalizedSku = `SJ10-${digitsOnly}`.toUpperCase();
             try {
                 const skuRes = await db.oracle.query(
-                    `SELECT * FROM products WHERE UPPER(TRIM(sku)) = $1 OR UPPER(TRIM(sku)) = $2 OR UPPER(REPLACE(sku, '-', '')) = $3 ORDER BY (CASE WHEN status = 'in_stock' THEN 0 ELSE 1 END) ASC LIMIT 5`,
+                    `SELECT * FROM products WHERE (UPPER(TRIM(sku)) = $1 OR UPPER(TRIM(sku)) = $2 OR UPPER(REPLACE(sku, '-', '')) = $3) AND status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 LIMIT 5`,
                     [normalizedSku, skuCompact.toUpperCase(), normalizedSku.replace('-', '')]
                 );
                 if (skuRes.rows.length > 0) {
@@ -329,7 +369,7 @@ exports.getSearchResults = async (req, res) => {
                     } catch (_) { return []; }
                 })(),
                 (catIdsArr.length > 0 && db.oracle)
-                    ? db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND category_id = ANY($1::text[]) ORDER BY views DESC LIMIT 200", [catIdsArr])
+                    ? db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 AND category_id = ANY($1::text[]) ORDER BY views DESC LIMIT 200", [catIdsArr])
                         .then((r) => (r.rows || []).map((x) => String(x.id).trim())).catch(() => [])
                     : Promise.resolve([])
             ]);
@@ -340,7 +380,7 @@ exports.getSearchResults = async (req, res) => {
             if (matchedIds.length < 10 && db.oracle && coreTokens.length > 0) {
                 const pgConds = coreTokens.map((_, i) => `(title ~* $${i + 1} OR LOWER(sku) ILIKE $${coreTokens.length + i + 1})`).join(' OR ');
                 const pgParams = [...coreTokens.map((t) => toPgWordRegex(t)), ...coreTokens.map((t) => `%${t}%`)];
-                const pgRes = await db.oracle.query(`SELECT id FROM products WHERE status = 'in_stock' AND (${pgConds}) LIMIT 200`, pgParams).catch(() => ({ rows: [] }));
+                const pgRes = await db.oracle.query(`SELECT id FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 AND (${pgConds}) LIMIT 200`, pgParams).catch(() => ({ rows: [] }));
                 matchedIds = [...new Set([...matchedIds, ...(pgRes.rows || []).map((r) => String(r.id).trim())])];
             }
 
@@ -350,10 +390,10 @@ exports.getSearchResults = async (req, res) => {
             const cappedIds = matchedIds.slice(0, 400);
             const placeholders = cappedIds.map((_, i) => `$${i + 1}`).join(',');
             const lightRes = await db.oracle.query(
-                `SELECT id, title, price, discounted_price, views, supplier_id, category_id FROM products WHERE id IN (${placeholders}) AND status = 'in_stock'`,
+                `SELECT id, title, price, discounted_price, views, supplier_id, category_id FROM products WHERE id IN (${placeholders}) AND status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0`,
                 cappedIds
             ).catch(() => ({ rows: [] }));
-            const lightRows = lightRes.rows || [];
+            const lightRows = await filterAvailableProducts(lightRes.rows || []);
             if (lightRows.length === 0) return res.json({ products: [], totalCount: 0, facets: null });
 
             const exactIds = lightRows.map((p) => String(p.id).trim());
@@ -549,8 +589,8 @@ exports.getExploreFeed = async (req, res) => {
 
         console.log(`🟢 [ORACLE DB] Fetching Explore Feed -> Page: ${page}`);
 
-        let sql = `SELECT * FROM products WHERE status = 'in_stock'`;
-        let countSql = `SELECT COUNT(*) as total FROM products WHERE status = 'in_stock'`;
+        let sql = `SELECT * FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0`;
+        let countSql = `SELECT COUNT(*) as total FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0`;
         let args = [];
         let paramIndex = 1; // Postgres uses $1, $2, $3
 
@@ -596,7 +636,8 @@ exports.getExploreFeed = async (req, res) => {
             page === 1 ? db.oracle.query(countSql, args) : Promise.resolve({rows: [{total: 0}]})
         ]);
 
-        let finalProducts = await constructProductCards(pRes.rows);
+        const availExploreRows = await filterAvailableProducts(pRes.rows);
+        let finalProducts = await constructProductCards(availExploreRows);
 
         res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=2592000');
 
@@ -641,7 +682,7 @@ exports.getProductStats = async (req, res) => {
    ====================================================== */
 exports.getHomepageData = async (req, res) => {
     // 🔥 Cache Key 'v7' kar di hai taake purana kharab cache clear ho jaye
-    const cacheKey = "homepage_master_cache_v8"; 
+    const cacheKey = "homepage_master_cache_v9"; 
     
     try {
         // ==========================================
@@ -669,8 +710,8 @@ exports.getHomepageData = async (req, res) => {
             db.inventory ? db.inventory.query("SELECT id, image_url, link_url FROM banners WHERE is_active = 1").catch(() => [[ ]]) : Promise.resolve([[ ]]),
             db.inventory ? db.inventory.query("SELECT id, name, image_url, slug, parent_id FROM categories ORDER BY name ASC").catch(() => [[ ]]) : Promise.resolve([[ ]]),
             db.inventory ? db.inventory.query("SELECT product_id FROM promoted_products WHERE payment_status = 'paid' AND start_date <= NOW() AND end_date >= NOW() ORDER BY start_date DESC LIMIT 50").catch(() => [[ ]]) : Promise.resolve([[ ]]),
-            db.reviews ? db.reviews.query("SELECT product_id FROM product_ratings ORDER BY review_count DESC LIMIT 50").catch(() => [[ ]]) : Promise.resolve([[ ]]),
-            db.db_social ? db.db_social.query("SELECT product_id, COUNT(*) as f_count FROM product_favorites GROUP BY product_id ORDER BY f_count DESC LIMIT 50").catch(()=>[[ ]]) : Promise.resolve([[ ]])
+            db.reviews ? db.reviews.query("SELECT product_id FROM product_ratings ORDER BY review_count DESC LIMIT 120").catch(() => [[ ]]) : Promise.resolve([[ ]]),
+            db.db_social ? db.db_social.query("SELECT product_id, COUNT(*) as f_count FROM product_favorites GROUP BY product_id ORDER BY f_count DESC LIMIT 120").catch(()=>[[ ]]) : Promise.resolve([[ ]])
         ]);
 
         // ==========================================
@@ -679,7 +720,7 @@ exports.getHomepageData = async (req, res) => {
         let topViewedRes = { rows: [] };
         if (db.oracle) {
             try { 
-                topViewedRes = await db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' ORDER BY views DESC LIMIT 50"); 
+                topViewedRes = await db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 ORDER BY views DESC LIMIT 120"); 
             } catch(e) {
                 console.warn("⚠️ Oracle views fetch failed:", e.message);
             }
@@ -693,7 +734,7 @@ exports.getHomepageData = async (req, res) => {
             ...(topViewedRes.rows || []).map(r => String(r.id))
         ];
         // Sirf top 60 unique viral IDs utha rahay hain
-        const finalViralIds = [...new Set(viralIdsPool)].slice(0, 60);
+        const finalViralIds = [...new Set(viralIdsPool)].slice(0, 150);
 
         // ==========================================
         // 🛡️ 4. FETCH FULL DETAILS FROM ORACLE
@@ -704,7 +745,7 @@ exports.getHomepageData = async (req, res) => {
                 [promotedRaw, viralRaw, latestRaw] = await Promise.all([
                     getProductsFromOracleByIds(promotedIds).catch(() => []),
                     getProductsFromOracleByIds(finalViralIds).catch(() => []),
-                    db.oracle.query("SELECT * FROM products WHERE status = 'in_stock' ORDER BY created_at DESC LIMIT 50").catch(() => ({ rows: [] }))
+                    db.oracle.query("SELECT * FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 ORDER BY created_at DESC LIMIT 160").catch(() => ({ rows: [] }))
                 ]);
             } catch(e) {
                 console.warn("⚠️ Oracle Product Detail Fetch failed:", e.message);
@@ -717,7 +758,7 @@ exports.getHomepageData = async (req, res) => {
         const [promotedTop50, viralEnriched, latestProducts] = await Promise.all([
             constructProductCards(promotedRaw || []),
             constructProductCards(viralRaw || []),
-            constructProductCards(latestRaw.rows || [])
+            filterAvailableProducts(latestRaw.rows || []).then(r => constructProductCards(r.slice(0, 50)))
         ]);
 
         // --- 🔥 POPULAR SORTING LOGIC (Safely handled) ---
@@ -826,7 +867,7 @@ exports.getSearchSuggestions = async (req, res) => {
         // 3. Fallback to Postgres Product Titles if keyword table is empty
         if (suggestions.length === 0 && db.oracle) {
             const prodRes = await db.oracle.query(
-                "SELECT DISTINCT title FROM products WHERE title ILIKE $1 LIMIT 6",
+                "SELECT DISTINCT title FROM products WHERE title ILIKE $1 AND status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 LIMIT 6",
                 [`%${cleanQ}%`]
             );
             prodRes.rows.forEach(p => suggestions.push(p.title));
@@ -860,7 +901,7 @@ exports.getProductBySlug = async (req, res) => {
         if (cachedProduct) {
             console.log(`⚡ [REDIS HIT] Serving Product "${decodedParam}" from Cache`);
             await redis.hIncrBy('product_views_buffer', JSON.parse(cachedProduct).id, 1);
-            res.setHeader('Cache-Control', CACHE_HEADER);
+            res.setHeader('Cache-Control', (typeof isOosPdp !== 'undefined' && isOosPdp) ? 'public, max-age=300' : CACHE_HEADER);
             return res.json(JSON.parse(cachedProduct));
         }
 
@@ -903,7 +944,7 @@ const [varRes, supRes, revRes, relRes, catRes, promotedRes, favCountRes, discoun
     db.oracle.query("SELECT id, custom_color as color, custom_size as size, price, stock, sku, image_url as image FROM variants WHERE product_id = $1", [product.id]), 
     db.suppliers.query("SELECT id, brand_name, profile_pic, verified_status, supplier_code, average_rating, followers_count, total_products, city FROM suppliers WHERE LOWER(TRIM(id)) = LOWER(TRIM(?)) LIMIT 1", [String(product.supplier_id || '').trim()]),
     db.reviews.query("SELECT id, user_name, rating, comment, image_urls, created_at FROM reviews WHERE product_id = ? ORDER BY created_at DESC LIMIT 10", [product.id]),
-    db.oracle.query("SELECT id, title, slug, sku, price, discounted_price, quantity, image_url, image_urls, video_url, supplier_id FROM products WHERE category_id = $1 AND id != $2 AND status='in_stock' LIMIT 8", [product.category_id || '0', product.id]),
+    db.oracle.query("SELECT id, title, slug, sku, price, discounted_price, quantity, image_url, image_urls, video_url, supplier_id FROM products WHERE category_id = $1 AND id != $2 AND status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 LIMIT 16", [product.category_id || '0', product.id]),
     db.inventory.query("SELECT c1.name as sub_name, c1.slug as sub_slug, c2.name as parent_name, c2.slug as parent_slug FROM categories c1 LEFT JOIN categories c2 ON c1.parent_id = c2.id WHERE c1.id = ?", [product.category_id || '0']),
     db.inventory.query("SELECT id FROM promoted_products WHERE product_id = ? AND payment_status='paid' AND end_date > NOW() LIMIT 1", [product.id]),
     (db.db_social || db.social) ? (db.db_social || db.social).query("SELECT COUNT(*) as total FROM product_favorites WHERE product_id = ?", [product.id]) : Promise.resolve([[{total: 0}]]),
@@ -912,13 +953,13 @@ const [varRes, supRes, revRes, relRes, catRes, promotedRes, favCountRes, discoun
     db.inventory.query("SELECT d.* FROM discount_products dp JOIN discounts d ON dp.discount_id = d.id WHERE d.is_active = 1 AND dp.product_id = ? LIMIT 1", [product.id]).catch(() => [[ ]])
 ]);
 
-        let relatedRaw = relRes.rows || [];
+        let relatedRaw = await filterAvailableProducts(relRes.rows || []);
         if (relatedRaw.length === 0) {
             const fallbackRes = await db.oracle.query(
-                "SELECT id, title, slug, sku, price, discounted_price, quantity, image_url, image_urls, video_url, supplier_id FROM products WHERE id != $1 AND status='in_stock' ORDER BY created_at DESC LIMIT 8",
+                "SELECT id, title, slug, sku, price, discounted_price, quantity, image_url, image_urls, video_url, supplier_id FROM products WHERE id != $1 AND status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 ORDER BY created_at DESC LIMIT 8",
                 [product.id]
             );
-            relatedRaw = fallbackRes.rows || [];
+            relatedRaw = await filterAvailableProducts(fallbackRes.rows || []);
         }
 
         const parsed = parseProduct(product);
@@ -1010,7 +1051,8 @@ const [varRes, supRes, revRes, relRes, catRes, promotedRes, favCountRes, discoun
         };
 
         // Save to Redis Cache
-        await redis.setEx(productCacheKey, 86400, JSON.stringify(response));
+        const isOosPdp = String(response.status || '').toLowerCase() !== 'in_stock' || Number(response.quantity || 0) <= 0;
+        await redis.setEx(productCacheKey, isOosPdp ? 300 : 86400, JSON.stringify(response));
 
         await redis.hIncrBy('product_views_buffer', String(product.id), 1);
 
@@ -1063,7 +1105,7 @@ exports.getCategoryRows = async (req, res) => {
                 const sql = `
                     SELECT * FROM products 
                     WHERE category_id IN (${placeholders}) 
-                    AND status='in_stock' 
+                    AND status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 
                     LIMIT 30
                 `;
                 
@@ -1071,7 +1113,8 @@ exports.getCategoryRows = async (req, res) => {
                 const res = await db.oracle.query(sql, ids);
                 
                 if(res.rows.length > 0) {
-                    let enriched = await constructProductCards(res.rows);
+                    const availCatRows = await filterAvailableProducts(res.rows);
+                    let enriched = await constructProductCards(availCatRows);
                     
                     // Add Favorites Count for sorting
                     let favMap = new Map();
@@ -1103,7 +1146,7 @@ exports.getCategoryRows = async (req, res) => {
 
         const rows = (await Promise.all(promises)).filter(r => r);
 
-        res.setHeader('Cache-Control', 'public, s-maxage=43200, stale-while-revalidate=3600');
+        res.setHeader('Cache-Control', 'public, s-maxage=1800, stale-while-revalidate=300');
         res.json(rows);
 
     } catch (e) { 
@@ -1135,8 +1178,8 @@ exports.getProductsByCategorySlug = async (req, res) => {
         const allCategoryIds = [category.id, ...children.map(c => c.id)];
 
         // 3. Build Oracle (Postgres) Query
-        let sql = `SELECT * FROM products WHERE status = 'in_stock'`;
-        let countSql = `SELECT COUNT(*) as total FROM products WHERE status = 'in_stock'`;
+        let sql = `SELECT * FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0`;
+        let countSql = `SELECT COUNT(*) as total FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0`;
         let args = [];
         let pIndex = 1; // Postgres uses $1, $2...
 
@@ -1186,7 +1229,8 @@ exports.getProductsByCategorySlug = async (req, res) => {
         ]);
 
         // 5. Enrich with Supplier Data & Badges
-        let enrichedProducts = await constructProductCards(pRes.rows);
+        const availCatSlugRows = await filterAvailableProducts(pRes.rows);
+        let enrichedProducts = await constructProductCards(availCatSlugRows);
         
         // --- G. Verified Supplier Filter (In-Memory) ---
         if (showVerified === 'true') {
@@ -1302,7 +1346,7 @@ exports.getSitemapUrls = async (req, res) => {
         const page = parseInt(req.query.page) || 1;
         const limit = parseInt(req.query.limit) || 1000;
         const offset = (page - 1) * limit;
-        const cacheKey = `sitemap_urls_v2_p${page}_l${limit}`;
+        const cacheKey = `sitemap_urls_v3_p${page}_l${limit}`;
 
         // 1. Check Redis Super Cache
         const cached = await redis.get(cacheKey);
@@ -1317,6 +1361,7 @@ exports.getSitemapUrls = async (req, res) => {
         const sql = `
             SELECT title, slug, sku, created_at as lastmod, image_urls, video_url, LEFT(description, 200) as short_desc 
             FROM products 
+            WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 
             ORDER BY id ASC 
             LIMIT $1 OFFSET $2
         `;
@@ -1324,7 +1369,7 @@ exports.getSitemapUrls = async (req, res) => {
         // Parallel queries: Data + Total Count
         const [dataRes, countRes] = await Promise.all([
             db.oracle.query(sql, [limit, offset]),
-            db.oracle.query("SELECT COUNT(*) as total FROM products")
+            db.oracle.query("SELECT COUNT(*) as total FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0")
         ]);
 
         const response = {
@@ -1347,7 +1392,7 @@ exports.getSitemapUrls = async (req, res) => {
    🔥 LIGHTWEIGHT COUNT ENDPOINT (ORACLE + REDIS)
    ====================================================== */
 exports.getSitemapCount = async (req, res) => {
-    const cacheKey = "sitemap_total_count_v2";
+    const cacheKey = "sitemap_total_count_v3";
     try {
         // 1. Check Redis
         const cachedCount = await redis.get(cacheKey);
@@ -1359,7 +1404,7 @@ exports.getSitemapCount = async (req, res) => {
         console.log("🟢 [ORACLE DB] Cache Miss! Fetching Total Product Count...");
 
         // 2. Query Oracle (Direct Count)
-        const result = await db.oracle.query("SELECT COUNT(id) as total FROM products");
+        const result = await db.oracle.query("SELECT COUNT(id) as total FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0");
         const totalCount = parseInt(result.rows[0].total || 0);
 
         // 3. Save to Redis for 24 Hours
@@ -1379,7 +1424,7 @@ exports.getGoogleShoppingProducts = async (req, res) => {
         const page = parseInt(req.query.page) || 1;
         const limit = parseInt(req.query.limit) || 1000;
         const offset = (page - 1) * limit;
-        const cacheKey = `google_json_feed_pg_${page}`;
+        const cacheKey = `google_json_feed_v2_pg_${page}`;
 
         // 1. Check Redis Super Cache
         const cachedData = await redis.get(cacheKey);
@@ -1392,7 +1437,7 @@ exports.getGoogleShoppingProducts = async (req, res) => {
 
         // 2. Fetch from Oracle
         const sql = `SELECT id, title, slug, sku, description, price, discounted_price, image_urls, image_url as thumbnail, brand
-                     FROM products WHERE status = 'in_stock' ORDER BY id ASC LIMIT $1 OFFSET $2`;
+                     FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 ORDER BY id ASC LIMIT $1 OFFSET $2`;
         const pRes = await db.oracle.query(sql, [limit, offset]);
         const products = pRes.rows;
 
@@ -1422,7 +1467,7 @@ exports.getGoogleShoppingProducts = async (req, res) => {
             };
         });
 
-        const countRes = await db.oracle.query("SELECT COUNT(*) FROM products WHERE status = 'in_stock'");
+        const countRes = await db.oracle.query("SELECT COUNT(*) FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0");
         const response = { products: finalProducts, totalCount: parseInt(countRes.rows[0].count) };
 
         // 3. Save to Redis for 2 Hours
@@ -1435,7 +1480,7 @@ exports.getGoogleShoppingProducts = async (req, res) => {
     }
 };
 exports.getGoogleShoppingMasterFeed = async (req, res) => {
-  const cacheKey = "google_shopping_xml_master";
+  const cacheKey = "google_shopping_xml_master_v2";
   try {
     // 1. Check Redis First
     const cachedXml = await redis.get(cacheKey);
@@ -1448,7 +1493,7 @@ exports.getGoogleShoppingMasterFeed = async (req, res) => {
     console.log("🟢 [ORACLE DB] Cache Miss! Generating Massive Master XML Feed...");
 
     const BASE_URL = "https://www.sj10.pk";
-    const result = await db.oracle.query("SELECT id, title, slug, sku, description, price, discounted_price, image_urls, image_url FROM products WHERE status = 'in_stock'");
+    const result = await db.oracle.query("SELECT id, title, slug, sku, description, price, discounted_price, image_urls, image_url FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0");
     const allProducts = result.rows;
 
     const escapeXml = (str) => String(str || "").replace(/[<>&'"]/g, (c) => ({'<':'&lt;','>':'&gt;','&':'&amp;','\'':'&apos;','"':'&quot;'}[c] || c));
@@ -1497,15 +1542,16 @@ exports.getLatestProductsRealTime = async (req, res) => {
             SELECT id, title, slug, sku, price, discounted_price, quantity, 
                    image_urls, video_url, supplier_id, created_at 
             FROM products 
-            WHERE status = 'in_stock'
+            WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0
             ORDER BY created_at DESC 
-            LIMIT 40
+            LIMIT 60
         `;
         
         const result = await db.oracle.query(sql);
 
         // Enrich with Supplier Badges and Ratings
-        const finalProducts = await constructProductCards(result.rows || []);
+        const availLatest = await filterAvailableProducts(result.rows || []);
+        const finalProducts = await constructProductCards(availLatest.slice(0, 40));
 
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         res.status(200).json(finalProducts);
@@ -1534,14 +1580,14 @@ exports.getProductCards = async (req, res) => {
             SELECT id, title, slug, sku, price, discounted_price, quantity, 
                    image_url, image_urls, video_url, supplier_id 
             FROM products 
-            WHERE status = 'in_stock'
+            WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0
             ORDER BY created_at DESC 
             LIMIT $1 OFFSET $2
         `;
         const args = [limit, offset];
 
         const result = await db.oracle.query(sql, args);
-        const rawProducts = result.rows;
+        const rawProducts = await filterAvailableProducts(result.rows);
 
         if (rawProducts.length === 0) {
             return res.json({ products: [], hasMore: false });
@@ -1649,14 +1695,14 @@ exports.getPopularProducts = async (req, res) => {
         console.log("🟢 [ORACLE DB] Fetching VIRAL & POPULAR Products...");
 
         // 1. Get IDs of the most reviewed products from TiDB MySQL (Proxy for High Sales)
-        const [reviewedRows] = await db.reviews.query("SELECT product_id FROM product_ratings ORDER BY review_count DESC LIMIT 45");
+        const [reviewedRows] = await db.reviews.query("SELECT product_id FROM product_ratings ORDER BY review_count DESC LIMIT 120");
         const revIds = reviewedRows.map(r => String(r.product_id));
 
         // 2. Get IDs of the most favorited products from TiDB MySQL (Social DB)
         let favIds = [];
         if ((db.db_social || db.social)) {
             try {
-                const [favRows] = await (db.db_social || db.social).query("SELECT product_id, COUNT(*) as fav_count FROM product_favorites GROUP BY product_id ORDER BY fav_count DESC LIMIT 45");
+                const [favRows] = await (db.db_social || db.social).query("SELECT product_id, COUNT(*) as fav_count FROM product_favorites GROUP BY product_id ORDER BY fav_count DESC LIMIT 120");
                 favIds = favRows.map(r => String(r.product_id));
             } catch(e) { console.error("Social DB Query Warning:", e.message); }
         }
@@ -1664,16 +1710,16 @@ exports.getPopularProducts = async (req, res) => {
         // 3. 🚨 CORE FIX: Get IDs of most viewed products from Oracle Postgres (Bypasses viewsClient)
         let viewIds = [];
         try {
-            const viewedRes = await db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' ORDER BY views DESC LIMIT 45");
+            const viewedRes = await db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 ORDER BY views DESC LIMIT 120");
             viewIds = viewedRes.rows.map(v => String(v.id));
         } catch(e) { console.error("Oracle Views Query Warning:", e.message); }
 
         // Combine all unique IDs
-        let popularIds = [...new Set([...revIds, ...favIds, ...viewIds])].slice(0, 60);
+        let popularIds = [...new Set([...revIds, ...favIds, ...viewIds])].slice(0, 150);
 
         if (popularIds.length === 0) {
             // Fallback to latest products if no stats exist
-            const fallback = await db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' ORDER BY created_at DESC LIMIT 40");
+            const fallback = await db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 ORDER BY created_at DESC LIMIT 80");
             popularIds = fallback.rows.map(r => String(r.id));
         }
 
@@ -1708,7 +1754,7 @@ exports.getPopularProducts = async (req, res) => {
         // Slice to return top 40 highly popular and sold products
         const finalProducts = enriched.slice(0, 40);
 
-        res.setHeader('Cache-Control', 'public, s-maxage=7200, stale-while-revalidate=600');
+        res.setHeader('Cache-Control', 'public, s-maxage=900, stale-while-revalidate=300');
         res.json(finalProducts);
 
     } catch (error) {
@@ -1836,14 +1882,14 @@ exports.getSearchSitemapChunk = async (req, res) => {
         const R2_URL = process.env.CF_PUBLIC_URL || 'https://media.sj10.pk';
 
         // 1. Fetch keywords + 1 cached pool of popular products (1 DB hit instead of 1,000 sequential ILIKE queries!)
-        const poolCacheKey = 'sitemap_prod_img_pool_v1';
+        const poolCacheKey = 'sitemap_prod_img_pool_v2';
         const getProdPool = async () => {
             try {
                 const cPool = await redis.get(poolCacheKey);
                 if (cPool) return JSON.parse(cPool);
             } catch (_) {}
             const resPg = await db.oracle.query(
-                "SELECT title, image_url, image_urls FROM products WHERE status = 'in_stock' ORDER BY views DESC LIMIT 2000"
+                "SELECT title, image_url, image_urls FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 ORDER BY views DESC LIMIT 2000"
             ).catch(() => ({ rows: [] }));
             const compactPool = (resPg.rows || []).map((p) => {
                 let rawImg = p.image_url;

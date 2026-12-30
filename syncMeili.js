@@ -18,7 +18,7 @@ async function startSync() {
     try {
         // 1. Fetch all active products from Postgres (Oracle Server 1)
         const result = await db.oracle.query(
-            "SELECT id, title, slug, sku, description, price, discounted_price, status, created_at FROM products WHERE status = 'in_stock'"
+            "SELECT id, title, slug, sku, description, price, discounted_price, status, created_at FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0"
         );
         const products = result.rows;
 

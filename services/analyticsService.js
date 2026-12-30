@@ -34,9 +34,12 @@ function getPKTHourKey(ts = Date.now()) {
 }
 
 const BOT_UA_REGEX =
-  /bot|crawl|spider|slurp|ahrefs|semrush|mj12|dotbot|petalbot|yandex|baiduspider|bingbot|googlebot|duckduckbot|applebot|facebookexternalhit|facebot|whatsapp|telegrambot|twitterbot|linkedinbot|slackbot|discordbot|pinterest|screaming\s?frog|headless|puppeteer|playwright|selenium|phantomjs|curl|wget|python|axios|node-fetch|go-http-client|okhttp|postman|insomnia|uptime|statuscake|pingdom|lighthouse|gtmetrix|gptbot|oai-searchbot|chatgpt|claudebot|anthropic|perplexity|bytespider|adsbot|mediapartners|inspectiontool|bingpreview/i;
+  /bot|crawl|spider|slurp|ahrefs|semrush|mj12|dotbot|petalbot|yandex|baiduspider|bingbot|googlebot|duckduckbot|applebot|facebookexternalhit|facebot|whatsapp|telegrambot|twitterbot|linkedinbot|slackbot|discordbot|pinterest|screaming\s?frog|headless|puppeteer|playwright|selenium|phantomjs|curl|wget|python|axios|node-fetch|undici|go-http-client|okhttp|aiohttp|postman|insomnia|uptime|statuscake|pingdom|lighthouse|gtmetrix|gptbot|oai-searchbot|chatgpt|claudebot|anthropic|perplexity|bytespider|adsbot|mediapartners|inspectiontool|bingpreview|zgrab|masscan|nmap|sqlmap/i;
 
-function classifyBotName(ua = '') {
+const DATACENTER_ISP_REGEX =
+  /amazon|aws|digitalocean|google cloud|googleusercontent|microsoft corporation|azure|oracle cloud|oracle corporation|hetzner|ovh|linode|vultr|alibaba|aliyun|tencent|contabo|hostinger|choopa|m247|datacamp|leaseweb|scaleway|clouvider|quadranet|kamatera|upcloud|huawei cloud|byteplus|servers\.com|ionos/i;
+
+function classifyBotName(ua = '', isDatacenter = false, country = '') {
   const s = String(ua || '').toLowerCase();
   if (s.includes('googlebot') || s.includes('adsbot') || s.includes('mediapartners') || s.includes('inspectiontool')) return 'Googlebot';
   if (s.includes('bingbot') || s.includes('bingpreview')) return 'Bingbot';
@@ -46,32 +49,85 @@ function classifyBotName(ua = '') {
   if (s.includes('mj12') || s.includes('dotbot') || s.includes('petalbot') || s.includes('bytespider')) return 'Heavy SEO/Data Bot';
   if (s.includes('gptbot') || s.includes('chatgpt') || s.includes('oai-searchbot') || s.includes('claudebot') || s.includes('anthropic') || s.includes('perplexity')) return 'AI Crawler';
   if (s.includes('facebook') || s.includes('whatsapp') || s.includes('telegram') || s.includes('twitter') || s.includes('pinterest')) return 'Social Preview Bot';
-  if (s.includes('headless') || s.includes('puppeteer') || s.includes('playwright') || s.includes('selenium') || s.includes('lighthouse')) return 'Headless/Automation';
-  if (s.includes('curl') || s.includes('wget') || s.includes('python') || s.includes('axios') || s.includes('go-http-client') || s.includes('postman')) return 'Script/Scraper';
-  return 'Other Bot';
+  if (s.includes('headless') || s.includes('puppeteer') || s.includes('playwright') || s.includes('selenium') || s.includes('phantomjs') || s.includes('lighthouse')) return 'Headless/Automation';
+  if (s.includes('curl') || s.includes('wget') || s.includes('python') || s.includes('axios') || s.includes('node-fetch') || s.includes('go-http-client') || s.includes('postman') || s.includes('aiohttp')) return 'Script/Scraper';
+  if (isDatacenter) return country ? ('Cloud/VPS Bot (' + country + ')') : 'Cloud/VPS Bot';
+  return 'Unverified/Other Bot';
 }
 
 const isRedisReady = () => Boolean(redis && redis.isOpen);
 
-async function recordBotEvent({ ua = '', path = '/', ip = '', source = 'frontend' }) {
+function extractClientIp(req) {
+  return String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || '')
+    .split(',')[0]
+    .trim();
+}
+
+async function lookupIpGeoCached(ip) {
+  if (!ip || ip === '127.0.0.1' || ip === '::1' || ip.startsWith('192.168.') || ip.startsWith('10.')) {
+    return null;
+  }
+  const cacheKey = 'sj10:ipgeo2:' + ip;
+  if (isRedisReady()) {
+    try {
+      const cached = await redis.get(cacheKey);
+      if (cached) return cached === '__NONE__' ? null : JSON.parse(cached);
+    } catch {}
+  }
+  try {
+    const res = await axios.get('https://ipwho.is/' + encodeURIComponent(ip), { timeout: 1500 });
+    if (res.data && res.data.success) {
+      const conn = res.data.connection || {};
+      const isp = String(conn.isp || conn.org || '');
+      const org = String(conn.org || '');
+      const geo = {
+        city: res.data.city || '',
+        region: res.data.region || '',
+        country: res.data.country_code || 'PK',
+        country_name: res.data.country || 'Pakistan',
+        lat: typeof res.data.latitude === 'number' ? res.data.latitude : null,
+        lng: typeof res.data.longitude === 'number' ? res.data.longitude : null,
+        isp,
+        org,
+        asn: conn.asn || null,
+        is_datacenter: DATACENTER_ISP_REGEX.test(isp + ' ' + org),
+      };
+      if (isRedisReady()) {
+        await redis.set(cacheKey, JSON.stringify(geo), { EX: 604800 }).catch(() => {});
+      }
+      return geo;
+    }
+  } catch {}
+  if (isRedisReady()) {
+    await redis.set(cacheKey, '__NONE__', { EX: 1800 }).catch(() => {});
+  }
+  return null;
+}
+
+async function recordBotEvent({ ua = '', path = '/', ip = '', source = 'frontend', country = '', city = '', isp = '', isDatacenter = false }) {
   try {
     const nowMs = Date.now();
     const dateStr = getPKTDateStr(nowMs);
     const hourKey = getPKTHourKey(nowMs);
-    const botName = classifyBotName(ua);
+    const botName = classifyBotName(ua, isDatacenter, country);
     const cleanPath = String(path || '/').slice(0, 180);
+    const cleanCountry = String(country || 'UNK').slice(0, 8);
 
     if (!isRedisReady()) return;
 
     const hBotStats = 'sj10:bots:hour:' + hourKey + ':stats';
     const hBotPaths = 'sj10:bots:hour:' + hourKey + ':paths';
+    const hBotCountries = 'sj10:bots:hour:' + hourKey + ':countries';
     const dBotLog = 'sj10:bots:day:' + dateStr + ':recent';
 
     const logEntry = JSON.stringify({
       bot: botName,
       path: cleanPath,
       ip: String(ip || '').slice(0, 48),
-      source: source,
+      country: cleanCountry,
+      city: String(city || '').slice(0, 60),
+      isp: String(isp || '').slice(0, 80),
+      source,
       ua: String(ua || '').slice(0, 140),
       time: new Date(nowMs).toISOString(),
     });
@@ -80,10 +136,12 @@ async function recordBotEvent({ ua = '', path = '/', ip = '', source = 'frontend
       redis.hIncrBy(hBotStats, 'total', 1),
       redis.hIncrBy(hBotStats, botName, 1),
       redis.expire(hBotStats, 129600),
+      redis.hIncrBy(hBotCountries, cleanCountry, 1),
+      redis.expire(hBotCountries, 129600),
       redis.zIncrBy(hBotPaths, 1, cleanPath),
       redis.expire(hBotPaths, 129600),
       redis.lPush(dBotLog, logEntry),
-      redis.lTrim(dBotLog, 0, 199),
+      redis.lTrim(dBotLog, 0, 299),
       redis.expire(dBotLog, 129600),
     ]);
   } catch {}
@@ -93,31 +151,41 @@ exports.recordApiBotHit = (req) => {
   const ua = String(req.headers['user-agent'] || '');
   if (!ua || !BOT_UA_REGEX.test(ua)) return;
   const ip = extractClientIp(req);
+  const cfCountry = String(req.headers['cf-ipcountry'] || '').trim();
+  const cfCity = String(req.headers['cf-ipcity'] || '').trim();
   setImmediate(() => {
-    recordBotEvent({ ua, path: req.originalUrl || req.path, ip, source: 'api_crawler' }).catch(() => {});
+    recordBotEvent({ ua, path: req.originalUrl || req.path, ip, source: 'api_crawler', country: cfCountry, city: cfCity }).catch(() => {});
   });
 };
 
-function isBotRequest(req, body = {}) {
-  const ua = String(req.headers['user-agent'] || '').trim();
-  if (!ua || ua.length < 15) return { isBot: true, ua };
-  if (BOT_UA_REGEX.test(ua)) return { isBot: true, ua };
-  if (body.webdriver === true || body.is_bot === true || body.event_type === 'bot_hit') return { isBot: true, ua: body.ua || ua };
-  if (body.human_proof !== true) return { isBot: true, ua };
+function isBotRequest(req, body = {}, ipGeo = null) {
+  const ua = String(req.headers['user-agent'] || body.ua || '').trim();
+  const hasSignedInUser = Boolean(body.user && body.user.id);
+
+  if (!ua || ua.length < 15) return { isBot: true, ua, reason: 'missing_ua' };
+  if (BOT_UA_REGEX.test(ua)) return { isBot: true, ua, reason: 'bot_ua' };
+  if (body.webdriver === true || body.is_bot === true || body.event_type === 'bot_hit') return { isBot: true, ua, reason: 'webdriver' };
+
+  // Guest traffic coming from cloud/VPS datacenter IPs (e.g. AWS/DigitalOcean/Oracle SG) -> classify as Bot!
+  if (!hasSignedInUser && ipGeo && ipGeo.is_datacenter) {
+    return { isBot: true, ua, reason: 'datacenter_ip', isDatacenter: true };
+  }
+
+  if (body.human_proof !== true) return { isBot: true, ua, reason: 'no_human_proof' };
 
   const ip = extractClientIp(req) || 'unknown';
   const now = Date.now();
   const rec = ipRateGuard.get(ip);
   if (!rec || now - rec.winStart > 60000) {
     ipRateGuard.set(ip, { winStart: now, count: 1 });
-    if (ipRateGuard.size > 2000) {
+    if (ipRateGuard.size > 3000) {
       for (const [k, v] of ipRateGuard.entries()) {
         if (now - v.winStart > 60000) ipRateGuard.delete(k);
       }
     }
   } else {
     rec.count++;
-    if (rec.count > 90) return { isBot: true, ua: 'RateAnomaly (' + ua.slice(0, 40) + ')' };
+    if (rec.count > 90) return { isBot: true, ua: 'RateAnomaly (' + ua.slice(0, 40) + ')', reason: 'rate_anomaly' };
   }
 
   return { isBot: false, ua };
@@ -164,88 +232,71 @@ function parseReferrerSource(referrer = '') {
   }
 }
 
-function extractClientIp(req) {
-  return String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || '')
-    .split(',')[0]
-    .trim();
-}
-
-async function lookupIpGeoCached(ip) {
-  if (!ip || ip === '127.0.0.1' || ip === '::1' || ip.startsWith('192.168.') || ip.startsWith('10.')) {
-    return null;
-  }
-  const cacheKey = 'sj10:ipgeo:' + ip;
-  if (isRedisReady()) {
-    try {
-      const cached = await redis.get(cacheKey);
-      if (cached) return cached === '__NONE__' ? null : JSON.parse(cached);
-    } catch {}
-  }
-  try {
-    const res = await axios.get('https://ipwho.is/' + encodeURIComponent(ip), { timeout: 900 });
-    if (res.data && res.data.success) {
-      const geo = {
-        city: res.data.city || '',
-        region: res.data.region || '',
-        country: res.data.country_code || 'PK',
-        lat: typeof res.data.latitude === 'number' ? res.data.latitude : null,
-        lng: typeof res.data.longitude === 'number' ? res.data.longitude : null,
-        isp: (res.data.connection && (res.data.connection.isp || res.data.connection.org)) || '',
-      };
-      if (isRedisReady()) {
-        await redis.set(cacheKey, JSON.stringify(geo), { EX: 604800 }).catch(() => {});
-      }
-      return geo;
-    }
-  } catch {}
-  if (isRedisReady()) {
-    await redis.set(cacheKey, '__NONE__', { EX: 3600 }).catch(() => {});
-  }
-  return null;
-}
-
 function extractLocationFromReq(req, body = {}, ipGeo = null) {
   const savedCity = String(body.city || '').trim();
   const fullPath = String(body.location_full_path || '').trim();
   const cfCity = String(req.headers['cf-ipcity'] || (ipGeo && ipGeo.city) || '').trim();
   const cfRegion = String(req.headers['cf-region'] || (ipGeo && ipGeo.region) || '').trim();
   const cfCountry = String(req.headers['cf-ipcountry'] || (ipGeo && ipGeo.country) || 'PK').trim();
-  const lat = typeof body.lat === 'number' ? body.lat : (ipGeo && ipGeo.lat !== undefined ? ipGeo.lat : null);
-  const lng = typeof body.lng === 'number' ? body.lng : (ipGeo && ipGeo.lng !== undefined ? ipGeo.lng : null);
+  const countryName = (ipGeo && ipGeo.country_name) || (cfCountry === 'PK' ? 'Pakistan' : cfCountry === 'SG' ? 'Singapore' : cfCountry);
+  const bodyHasGps = typeof body.lat === 'number' && typeof body.lng === 'number';
+  const lat = bodyHasGps ? body.lat : (ipGeo && ipGeo.lat !== undefined ? ipGeo.lat : null);
+  const lng = bodyHasGps ? body.lng : (ipGeo && ipGeo.lng !== undefined ? ipGeo.lng : null);
+  const isDc = Boolean(ipGeo && ipGeo.is_datacenter);
 
+  if (bodyHasGps) {
+    return {
+      city: savedCity || cfCity || 'Pakistan',
+      region: cfRegion,
+      country: cfCountry,
+      country_name: countryName,
+      full_path: fullPath || [savedCity || cfCity, cfRegion, countryName].filter(Boolean).join(', '),
+      lat, lng,
+      isp: (ipGeo && ipGeo.isp) || '',
+      is_datacenter: isDc,
+      source: 'gps_exact',
+      accuracy_label: 'Exact GPS (User Allowed)',
+    };
+  }
   if (savedCity && savedCity.toLowerCase() !== 'pakistan') {
     return {
       city: savedCity,
-      full_path: fullPath || savedCity,
-      lat,
-      lng,
-      region: cfRegion || '',
+      region: cfRegion,
       country: cfCountry,
+      country_name: countryName,
+      full_path: fullPath || savedCity,
+      lat, lng,
       isp: (ipGeo && ipGeo.isp) || '',
-      source: typeof body.lat === 'number' ? 'gps_exact' : 'user_saved',
+      is_datacenter: isDc,
+      source: 'user_saved',
+      accuracy_label: 'Saved Address (Estimated Pin)',
     };
   }
   if (cfCity) {
     return {
       city: cfCity,
-      full_path: cfRegion ? cfCity + ', ' + cfRegion : cfCity,
-      lat,
-      lng,
-      region: cfRegion || '',
+      region: cfRegion,
       country: cfCountry,
+      country_name: countryName,
+      full_path: [cfCity, cfRegion, countryName].filter(Boolean).join(', '),
+      lat, lng,
       isp: (ipGeo && ipGeo.isp) || '',
+      is_datacenter: isDc,
       source: ipGeo ? 'ip_geo' : 'cf_header',
+      accuracy_label: 'Estimated City (ISP Hub)',
     };
   }
   return {
-    city: 'Pakistan',
-    full_path: fullPath || 'Pakistan',
-    lat,
-    lng,
-    region: cfRegion || '',
+    city: countryName === 'Pakistan' ? 'Pakistan' : countryName,
+    region: cfRegion,
     country: cfCountry,
+    country_name: countryName,
+    full_path: fullPath || countryName,
+    lat, lng,
     isp: (ipGeo && ipGeo.isp) || '',
+    is_datacenter: isDc,
     source: 'unknown',
+    accuracy_label: 'Approximate Country Only',
   };
 }
 
@@ -291,7 +342,7 @@ async function saveSessionRecord(session, dateStr) {
 }
 
 // ==========================================
-// INGEST EVENT (REAL HUMANS + SEPARATE BOTS)
+// INGEST EVENT (REAL HUMANS VS BOTS)
 // ==========================================
 exports.recordAnalyticsEvent = async (req, res) => {
   let body = req.body;
@@ -300,43 +351,67 @@ exports.recordAnalyticsEvent = async (req, res) => {
   }
   if (!body || typeof body !== 'object') return res.status(204).end();
 
-  const botCheck = isBotRequest(req, body);
-  if (botCheck.isBot) {
-    if (body.event_type === 'bot_hit' || BOT_UA_REGEX.test(botCheck.ua)) {
-      await recordBotEvent({
-        ua: botCheck.ua,
-        path: body.path || '/',
-        ip: extractClientIp(req),
-        source: 'frontend_bot',
-      });
-    }
-    return res.status(204).end();
-  }
-
-  const sessionId = String(body.session_id || '').trim().slice(0, 64);
-  const visitorId = String(body.visitor_id || '').trim().slice(0, 64);
-  const eventType = String(body.event_type || 'page_view').trim();
-
-  if (!sessionId || !visitorId) return res.status(204).end();
-
+  const clientIp = extractClientIp(req);
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const dateStr = getPKTDateStr(nowMs);
   const hourKey = getPKTHourKey(nowMs);
 
+  const sessionId = String(body.session_id || '').trim().slice(0, 64);
+  const visitorId = String(body.visitor_id || '').trim().slice(0, 64);
+  const eventType = String(body.event_type || 'page_view').trim();
+
   try {
-    let session = await getSessionRecord(sessionId, dateStr);
+    let session = sessionId ? await getSessionRecord(sessionId, dateStr) : null;
+    const ipGeo = (!session || !(session.location && session.location.isp)) ? await lookupIpGeoCached(clientIp) : null;
+
+    const botCheck = isBotRequest(req, body, ipGeo);
+    if (botCheck.isBot) {
+      // Log ALL real bots, datacenter scrapers & rate anomalies into Bots Monitor
+      if (botCheck.reason !== 'no_human_proof' || body.event_type === 'bot_hit') {
+        await recordBotEvent({
+          ua: botCheck.ua,
+          path: body.path || '/',
+          ip: clientIp,
+          country: (ipGeo && ipGeo.country) || req.headers['cf-ipcountry'] || '',
+          city: (ipGeo && ipGeo.city) || req.headers['cf-ipcity'] || '',
+          isp: (ipGeo && ipGeo.isp) || '',
+          isDatacenter: Boolean(botCheck.isDatacenter || (ipGeo && ipGeo.is_datacenter)),
+          source: botCheck.isDatacenter ? 'cloud_datacenter' : 'frontend_bot',
+        });
+      }
+      return res.status(204).end();
+    }
+
+    if (!sessionId || !visitorId) return res.status(204).end();
+
     const parsedUA = parseUserAgent(req.headers['user-agent'] || '');
-    const clientIp = extractClientIp(req);
-    const ipGeo = !session || !(session.location && session.location.isp) ? await lookupIpGeoCached(clientIp) : null;
     const loc = extractLocationFromReq(req, body, ipGeo);
+
+    // Accurate Returning vs New check (Client visit_count > 1 OR Redis known visitor history)
+    let isKnownPreviously = (parseInt(body.visit_count) || 1) > 1;
+    if (!session && isRedisReady()) {
+      try {
+        const seenTodayOrBefore = await redis.sIsMember('sj10:known_humans', visitorId);
+        if (seenTodayOrBefore) {
+          const alreadyInToday = await redis.sIsMember('sj10:day:' + dateStr + ':visitors', visitorId);
+          if (!alreadyInToday) isKnownPreviously = true;
+        }
+        await Promise.allSettled([
+          redis.sAdd('sj10:known_humans', visitorId),
+          redis.expire('sj10:known_humans', 90 * 86400),
+          redis.sAdd('sj10:day:' + dateStr + ':visitors', visitorId),
+          redis.expire('sj10:day:' + dateStr + ':visitors', 129600),
+        ]);
+      } catch {}
+    }
 
     if (!session) {
       session = {
         session_id: sessionId,
         visitor_id: visitorId,
         visit_number: Math.max(1, parseInt(body.visit_count) || 1),
-        is_returning: (parseInt(body.visit_count) || 1) > 1,
+        is_returning: isKnownPreviously,
         is_logged_in: Boolean(body.user && body.user.id),
         user: body.user && body.user.id
           ? {
@@ -364,6 +439,7 @@ exports.recordAnalyticsEvent = async (req, res) => {
         network: {
           ip: clientIp || null,
           isp: (ipGeo && ipGeo.isp) || null,
+          is_datacenter: Boolean(ipGeo && ipGeo.is_datacenter),
           connection_type: (body.network && body.network.type) || null,
           effective_type: (body.network && body.network.effective_type) || null,
           downlink_mbps: (body.network && body.network.downlink_mbps !== undefined) ? body.network.downlink_mbps : null,
@@ -420,6 +496,7 @@ exports.recordAnalyticsEvent = async (req, res) => {
     session.network = {
       ip: clientIp || (session.network && session.network.ip) || null,
       isp: (ipGeo && ipGeo.isp) || (session.network && session.network.isp) || null,
+      is_datacenter: Boolean((ipGeo && ipGeo.is_datacenter) || (session.network && session.network.is_datacenter)),
       connection_type: (body.network && body.network.type) || (session.network && session.network.connection_type) || null,
       effective_type: (body.network && body.network.effective_type) || (session.network && session.network.effective_type) || null,
       downlink_mbps: (body.network && body.network.downlink_mbps !== undefined) ? body.network.downlink_mbps : (session.network && session.network.downlink_mbps !== undefined ? session.network.downlink_mbps : null),
@@ -429,7 +506,7 @@ exports.recordAnalyticsEvent = async (req, res) => {
 
     if (loc.source === 'gps_exact' || loc.source === 'user_saved') {
       session.location = Object.assign({}, loc, { isp: loc.isp || (session.location && session.location.isp) || '' });
-    } else if (!session.location || session.location.city === 'Pakistan') {
+    } else if (!session.location || session.location.city === 'Pakistan' || session.location.source === 'unknown') {
       session.location = loc;
     }
 
@@ -491,9 +568,7 @@ exports.recordAnalyticsEvent = async (req, res) => {
       }
     } else if (eventType === 'zero_result_search') {
       const q = String(body.query || '').trim().slice(0, 100);
-      if (q) {
-        pushTimeline('zero_search', '0 Results for: "' + q + '"');
-      }
+      if (q) pushTimeline('zero_search', '0 Results for: "' + q + '"');
     } else if (eventType === 'add_to_cart' || eventType === 'buy_now' || eventType === 'checkout_start' || eventType === 'order_placed') {
       session.funnel[eventType] = (session.funnel[eventType] || 0) + 1;
       pushTimeline(eventType, eventType.replace(/_/g, ' ').toUpperCase() + ': ' + (body.title || pageTitle || pagePath), { path: pagePath });
@@ -573,22 +648,20 @@ exports.recordAnalyticsEvent = async (req, res) => {
 };
 
 // ==========================================
-// HOT -> SUMMARY + COLD COMPACTION & 24H HOT CLEANUP
+// HOT -> SUMMARY + RICH COMPACT COLD ARCHIVE
 // ==========================================
 function buildDailySummary(dateStr, sessionsList = [], botData = null) {
   const uniqueVisitors = new Set();
   const loggedInVisitors = new Set();
   const guestVisitors = new Set();
   const returningVisitors = new Set();
+  const newVisitors = new Set();
   const productMap = new Map();
   const pageMap = new Map();
   const searchMap = new Map();
   const zeroSearchMap = new Map();
-  const devices = {};
-  const browsers = {};
-  const osMap = {};
-  const cities = {};
-  const referrers = {};
+  const visitorActivityMap = new Map();
+  const devices = {}, browsers = {}, osMap = {}, cities = {}, countries = {}, isps = {}, referrers = {};
   const hourly = {};
 
   for (let h = 0; h < 24; h++) {
@@ -605,22 +678,45 @@ function buildDailySummary(dateStr, sessionsList = [], botData = null) {
     if (s.is_logged_in) loggedInVisitors.add(s.visitor_id);
     else guestVisitors.add(s.visitor_id);
     if (s.is_returning) returningVisitors.add(s.visitor_id);
+    else newVisitors.add(s.visitor_id);
 
     const devType = (s.device && s.device.type) || 'Desktop';
     const brName = (s.device && s.device.browser) || 'Other';
     const osName = (s.device && s.device.os) || 'Other';
     const cityName = (s.location && s.location.city) || 'Pakistan';
+    const countryName = (s.location && (s.location.country_name || s.location.country)) || 'Pakistan';
+    const ispName = (s.network && s.network.isp) || '';
     const refName = s.referrer || 'Direct';
 
     devices[devType] = (devices[devType] || 0) + 1;
     browsers[brName] = (browsers[brName] || 0) + 1;
     osMap[osName] = (osMap[osName] || 0) + 1;
     cities[cityName] = (cities[cityName] || 0) + 1;
+    countries[countryName] = (countries[countryName] || 0) + 1;
+    if (ispName) isps[ispName] = (isps[ispName] || 0) + 1;
     referrers[refName] = (referrers[refName] || 0) + 1;
 
     totalDuration += Number(s.duration_sec || 0);
     totalActiveSec += Number(s.active_sec || 0);
     pageviews += Number(s.pageviews || 0);
+
+    // Track most active human visitor
+    const vKey = s.is_logged_in && s.user?.id ? ('u:' + s.user.id) : ('g:' + s.visitor_id);
+    const prevAct = visitorActivityMap.get(vKey) || {
+      visitor_id: s.visitor_id,
+      name: s.is_logged_in ? (s.user?.full_name || 'Signed-In User') : ('Guest ' + String(s.visitor_id || '').slice(0, 8)),
+      is_logged_in: Boolean(s.is_logged_in),
+      is_returning: Boolean(s.is_returning),
+      city: cityName,
+      country: countryName,
+      pageviews: 0,
+      duration_sec: 0,
+      sessions: 0,
+    };
+    prevAct.pageviews += Number(s.pageviews || 0);
+    prevAct.duration_sec += Number(s.duration_sec || 0);
+    prevAct.sessions += 1;
+    visitorActivityMap.set(vKey, prevAct);
 
     const entryMs = new Date(s.entry_time).getTime();
     const entryHour = getPKTHourKey(entryMs).slice(11, 13);
@@ -681,9 +777,10 @@ function buildDailySummary(dateStr, sessionsList = [], botData = null) {
     date: dateStr,
     totals: {
       unique_visitors: uniqueVisitors.size,
+      new_visitors: newVisitors.size,
+      returning_visitors: returningVisitors.size,
       logged_in_visitors: loggedInVisitors.size,
       guest_visitors: guestVisitors.size,
-      returning_visitors: returningVisitors.size,
       total_sessions: totalSessions,
       pageviews,
       product_views: productViews,
@@ -698,17 +795,14 @@ function buildDailySummary(dateStr, sessionsList = [], botData = null) {
       avg_duration_sec: totalSessions > 0 ? Math.round(totalDuration / totalSessions) : 0,
       avg_active_sec: totalSessions > 0 ? Math.round(totalActiveSec / totalSessions) : 0,
     },
-    bots: botData || { total: 0, breakdown: {}, top_paths: [] },
+    bots: botData || { total: 0, breakdown: {}, countries: {}, top_paths: [] },
     hourly: hourlySerialized,
+    top_users: Array.from(visitorActivityMap.values()).sort((a, b) => b.pageviews - a.pageviews).slice(0, 15),
     top_products: Array.from(productMap.values()).sort((a, b) => b.views - a.views).slice(0, 50),
     top_pages: Array.from(pageMap.entries()).map(([p, views]) => ({ path: p, views })).sort((a, b) => b.views - a.views).slice(0, 30),
     top_searches: Array.from(searchMap.entries()).map(([query, count]) => ({ query, count })).sort((a, b) => b.count - a.count).slice(0, 40),
     zero_result_searches: Array.from(zeroSearchMap.entries()).map(([query, count]) => ({ query, count })).sort((a, b) => b.count - a.count).slice(0, 40),
-    devices,
-    browsers,
-    os: osMap,
-    cities,
-    referrers,
+    devices, browsers, os: osMap, cities, countries, isps, referrers,
     updated_at: new Date().toISOString(),
   };
 }
@@ -717,20 +811,55 @@ function toColdCompactRecords(sessionsList = []) {
   return sessionsList.map((s) => ({
     session_id: s.session_id,
     visitor_id: s.visitor_id,
+    visit_number: s.visit_number || 1,
+    is_returning: Boolean(s.is_returning),
     is_logged_in: Boolean(s.is_logged_in),
     user: s.user ? {
       id: s.user.id,
       full_name: s.user.full_name,
       email: s.user.email || '',
+      phone_number: s.user.phone_number || null,
     } : null,
-    location: { city: (s.location && s.location.city) || 'Pakistan', country: (s.location && s.location.country) || 'PK' },
-    device: { type: (s.device && s.device.type) || 'Desktop', os: (s.device && s.device.os) || 'Other', browser: (s.device && s.device.browser) || 'Other' },
+    location: {
+      city: (s.location && s.location.city) || 'Pakistan',
+      region: (s.location && s.location.region) || '',
+      country: (s.location && s.location.country) || 'PK',
+      country_name: (s.location && s.location.country_name) || 'Pakistan',
+      full_path: (s.location && s.location.full_path) || 'Pakistan',
+      lat: s.location && s.location.lat !== undefined ? s.location.lat : null,
+      lng: s.location && s.location.lng !== undefined ? s.location.lng : null,
+      source: (s.location && s.location.source) || 'unknown',
+      accuracy_label: (s.location && s.location.accuracy_label) || 'Estimated City (ISP Hub)',
+    },
+    device: {
+      type: (s.device && s.device.type) || 'Desktop',
+      os: (s.device && s.device.os) || 'Other',
+      browser: (s.device && s.device.browser) || 'Other',
+      model: (s.device && s.device.model) || null,
+      screen: (s.device && s.device.screen) || '',
+      fingerprint: (s.device && s.device.fingerprint) || null,
+    },
+    network: {
+      ip: (s.network && s.network.ip) || null,
+      isp: (s.network && s.network.isp) || null,
+      connection_type: (s.network && s.network.connection_type) || null,
+      effective_type: (s.network && s.network.effective_type) || null,
+      downlink_mbps: (s.network && s.network.downlink_mbps !== undefined) ? s.network.downlink_mbps : null,
+      is_datacenter: Boolean(s.network && s.network.is_datacenter),
+    },
     referrer: s.referrer || 'Direct',
+    current_page: s.current_page || '/',
     entry_time: s.entry_time,
     last_seen: s.last_seen,
     duration_sec: s.duration_sec || 0,
+    active_sec: s.active_sec || 0,
     pageviews: s.pageviews || 0,
+    pages_visited: Array.isArray(s.pages_visited) ? s.pages_visited.slice(-15) : [],
+    products_viewed: Array.isArray(s.products_viewed) ? s.products_viewed.slice(0, 10) : [],
     products_count: (s.products_viewed || []).length,
+    searches: Array.isArray(s.searches) ? s.searches.slice(0, 10) : [],
+    leads: s.leads || { phone: 0, whatsapp: 0, chat: 0, favorite: 0 },
+    funnel: s.funnel || { add_to_cart: 0, buy_now: 0, checkout_start: 0, order_placed: 0 },
     orders: (s.funnel && s.funnel.order_placed) || 0,
     storage_tier: 'COLD',
   }));
@@ -750,13 +879,15 @@ async function getDaySessionsRaw(dateStr) {
 
 async function getDayBotSummary(dateStr) {
   const breakdown = {};
+  const countries = {};
   const pathMap = new Map();
   let total = 0;
-  if (!isRedisReady()) return { total: 0, breakdown: {}, top_paths: [] };
+  if (!isRedisReady()) return { total: 0, breakdown: {}, countries: {}, top_paths: [] };
   for (let h = 0; h < 24; h++) {
     const hk = dateStr + '-' + String(h).padStart(2, '0');
-    const [stats, paths] = await Promise.all([
+    const [stats, cStats, paths] = await Promise.all([
       redis.hGetAll('sj10:bots:hour:' + hk + ':stats').catch(() => ({})),
+      redis.hGetAll('sj10:bots:hour:' + hk + ':countries').catch(() => ({})),
       redis.zRangeWithScores('sj10:bots:hour:' + hk + ':paths', 0, 19, { REV: true }).catch(() => []),
     ]);
     for (const [k, v] of Object.entries(stats || {})) {
@@ -764,12 +895,15 @@ async function getDayBotSummary(dateStr) {
       if (k === 'total') total += n;
       else breakdown[k] = (breakdown[k] || 0) + n;
     }
+    for (const [c, v] of Object.entries(cStats || {})) {
+      countries[c] = (countries[c] || 0) + (parseInt(v) || 0);
+    }
     for (const item of paths || []) {
       pathMap.set(item.value, (pathMap.get(item.value) || 0) + Number(item.score || 0));
     }
   }
   const top_paths = Array.from(pathMap.entries()).map(([p, count]) => ({ path: p, count })).sort((a, b) => b.count - a.count).slice(0, 25);
-  return { total, breakdown, top_paths };
+  return { total, breakdown, countries, top_paths };
 }
 
 async function uploadGzipJsonToR2(key, dataObj) {
@@ -837,7 +971,6 @@ async function compactExpiredHotLogs() {
         await uploadGzipJsonToR2('analytics/cold/' + dateStr + '.json.gz', coldRecords);
       }
 
-      // Delete Hot log after 24h & free Redis day key
       await s3.send(new DeleteObjectCommand({ Bucket: R2_BUCKET, Key: item.Key }));
       if (isRedisReady()) await redis.del('sj10:day:' + dateStr + ':sessions').catch(() => {});
       compacted++;
@@ -858,7 +991,6 @@ exports.flushAndCompactAnalytics = async () => {
   return { today: todayStr, flushedToday, compacted };
 };
 
-// Distributed Background Worker (Every 15 Minutes, Only 1 PM2 Instance Runs via Redis Lock)
 setInterval(async () => {
   if (!isRedisReady()) return;
   try {
@@ -867,3 +999,4 @@ setInterval(async () => {
     await exports.flushAndCompactAnalytics();
   } catch {}
 }, 15 * 60 * 1000);
+

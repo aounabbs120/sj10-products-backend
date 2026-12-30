@@ -52,7 +52,7 @@ exports.aiSearchProducts = async (req, res) => {
 
         if (!rawQ) return res.status(200).json({ success: true, totalFound: 0, products: [], searchUrl: BASE_SITE + '/explore' });
 
-        const cacheKey = 'ai_prod_v6_' + [rawQ, coreStr, genderNorm, minP, maxP, sort, maxItems].join('_').toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+        const cacheKey = 'ai_prod_v7_' + [rawQ, coreStr, genderNorm, minP, maxP, sort, maxItems].join('_').toLowerCase().replace(/[^a-z0-9_]+/g, '_');
         if (redis && typeof redis.get === 'function') {
             try { const c = await redis.get(cacheKey); if (c) return res.status(200).json(JSON.parse(c)); } catch (_) {}
         }
@@ -86,7 +86,7 @@ exports.aiSearchProducts = async (req, res) => {
             const [revTop, favTop, viewTop] = await Promise.all([
                 db.reviews ? db.reviews.query('SELECT product_id FROM product_ratings ORDER BY review_count DESC LIMIT 60').then(([r]) => (r || []).map((x) => String(x.product_id || '').trim())).catch(() => []) : Promise.resolve([]),
                 (db.db_social || db.social) ? (db.db_social || db.social).query('SELECT product_id, COUNT(*) AS fc FROM product_favorites GROUP BY product_id ORDER BY fc DESC LIMIT 60').then(([r]) => (r || []).map((x) => String(x.product_id || '').trim())).catch(() => []) : Promise.resolve([]),
-                db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' ORDER BY views DESC LIMIT 80").then((r) => (r.rows || []).map((x) => String(x.id).trim())).catch(() => [])
+                db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 ORDER BY views DESC LIMIT 80").then((r) => (r.rows || []).map((x) => String(x.id).trim())).catch(() => [])
             ]);
             candidateIds = [...new Set([...meta.promotedIds.slice(0, 60), ...revTop, ...favTop, ...viewTop])].filter(Boolean).slice(0, 160);
         } else {
@@ -105,11 +105,11 @@ exports.aiSearchProducts = async (req, res) => {
                     } catch (_) { return []; }
                 })(),
                 (catIdsArr.length > 0 && db.oracle)
-                    ? db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND category_id = ANY($1::text[]) ORDER BY views DESC LIMIT 80", [catIdsArr]).then((r) => (r.rows || []).map((x) => String(x.id).trim())).catch(() => [])
+                    ? db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 AND category_id = ANY($1::text[]) ORDER BY views DESC LIMIT 80", [catIdsArr]).then((r) => (r.rows || []).map((x) => String(x.id).trim())).catch(() => [])
                     : Promise.resolve([]),
                 // FIXED: Both \m AND \M word boundaries so 'bra' NEVER matches 'braided'!
                 (db.oracle && coreTokens.length > 0)
-                    ? db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND (" + coreTokens.map((_, i) => 'title ~* $' + (i + 1)).join(' OR ') + ') LIMIT 80', coreTokens.map((t) => toPgWordRegex(t))).then((r) => (r.rows || []).map((x) => String(x.id).trim())).catch(() => [])
+                    ? db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 AND (" + coreTokens.map((_, i) => 'title ~* $' + (i + 1)).join(' OR ') + ') LIMIT 80', coreTokens.map((t) => toPgWordRegex(t))).then((r) => (r.rows || []).map((x) => String(x.id).trim())).catch(() => [])
                     : Promise.resolve([])
             ]);
             candidateIds = [...new Set([...cCore, ...pgCore, ...mCore])];
@@ -118,7 +118,7 @@ exports.aiSearchProducts = async (req, res) => {
                 const altCatArr = Array.from(altCatIds);
                 const [mAlt, cAlt] = await Promise.all([
                     altList.length > 0 ? meiliClient.index('products').search(altList.slice(0, 3).join(' '), { limit: 80, attributesToRetrieve: ['id'] }).then((r) => (r.hits || []).map((h) => String(h.id).trim())).catch(() => []) : Promise.resolve([]),
-                    (altCatArr.length > 0 && db.oracle) ? db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND category_id = ANY($1::text[]) ORDER BY views DESC LIMIT 60", [altCatArr]).then((r) => (r.rows || []).map((x) => String(x.id).trim())).catch(() => []) : Promise.resolve([])
+                    (altCatArr.length > 0 && db.oracle) ? db.oracle.query("SELECT id FROM products WHERE status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0 AND category_id = ANY($1::text[]) ORDER BY views DESC LIMIT 60", [altCatArr]).then((r) => (r.rows || []).map((x) => String(x.id).trim())).catch(() => []) : Promise.resolve([])
                 ]);
                 candidateIds = [...new Set([...candidateIds, ...cAlt, ...mAlt])];
             }
@@ -129,7 +129,7 @@ exports.aiSearchProducts = async (req, res) => {
 
         const placeholders = uniqueIds.map((_, i) => '$' + (i + 1)).join(',');
         const pRes = await db.oracle.query(
-            "SELECT id, title, slug, sku, price, discounted_price, quantity, status, views, supplier_id, category_id, warranty_type, warranty_details, package_information, description, colors, sizes, brand FROM products WHERE id IN (" + placeholders + ") AND status = 'in_stock'",
+            "SELECT id, title, slug, sku, price, discounted_price, quantity, status, views, supplier_id, category_id, warranty_type, warranty_details, package_information, description, colors, sizes, brand FROM products WHERE id IN (" + placeholders + ") AND status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0",
             uniqueIds
         );
         let rows = pRes.rows || [];
@@ -256,6 +256,29 @@ exports.aiSearchProducts = async (req, res) => {
                         if (vSizes.length > 0) p.sizes = vSizes;
                         p.variants = vList.slice(0, 12);
                     }
+                }
+            } catch (_) {}
+        }
+
+        // Drop any item that has variant rows where none are in stock
+        if (out.length > 0 && db.oracle) {
+            try {
+                const chkIds = out.map((x) => x.id);
+                const cp = chkIds.map((_, i) => ' searchUrl: BASE_SITE + '/search?q=' + encodeURIComponent(coreStr || rawQ), products: out };
+        if (redis && typeof redis.setEx === 'function') redis.setEx(cacheKey, 600, JSON.stringify(payload)).catch(() => {});
+        return res.status(200).json(payload);
+    } catch (err) {
+        console.error('AI Search Products Error:', err.message);
+        return res.status(500).json({ success: false, totalFound: 0, products: [], backendError: true });
+    }
+};
+ + (i + 1)).join(',');
+                const vr = await db.oracle.query('SELECT product_id, MAX(COALESCE(stock, 0)) AS ms FROM variants WHERE product_id IN (' + cp + ') GROUP BY product_id', chkIds);
+                const deadSet = new Set((vr.rows || []).filter((r) => parseInt(r.ms || 0, 10) <= 0).map((r) => String(r.product_id)));
+                if (deadSet.size > 0) {
+                    const filtered = out.filter((x) => !deadSet.has(String(x.id)));
+                    out.length = 0;
+                    out.push(...filtered);
                 }
             } catch (_) {}
         }
