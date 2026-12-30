@@ -26,6 +26,36 @@ const parseProduct = (p) => {
     return p;
 };
 
+
+// --- SEO HELPER: Strip full URL / duplicate /products/ & duplicate SKU from slugs ---
+const cleanProductSlugBackend = (rawSlug, sku, fallbackId) => {
+    let slug = String(rawSlug || fallbackId || '').trim();
+    try { if (/%[0-9a-f]{2}/i.test(slug)) slug = decodeURIComponent(slug); } catch (_) {}
+    slug = slug.replace(/^https?:\/\/[^/]+\/products\//i, '');
+    slug = slug.replace(/^\/?products\//i, '');
+    slug = slug.replace(/^https?:\/\//i, '');
+    slug = slug.replace(/^\/+|\/+$/g, '');
+    const cleanSku = sku ? String(sku).trim() : '';
+    if (cleanSku && slug && !slug.toLowerCase().endsWith('-' + cleanSku.toLowerCase())) {
+        slug = slug + '-' + cleanSku;
+    }
+    return slug;
+};
+
+// --- SEO HELPER: Allow real Pakistani search queries, block ONLY bot/junk spam ---
+const JUNK_KW_PATTERNS = [
+    /^https?:/i, /site:/i, /www\./i, /welcome to our/i, /pack of and/i,
+    /in full body/i, /latest and stylish/i, /2025 new home/i,
+    /[\u3040-\u30ff\u4e00-\u9faf]/, /[<>{}]/
+];
+const JUNK_KW_EXACT = new Set(['product', 'products', 'price', 'item', 'items', 'gift', 'joint', 'rack', 'ring', 'acrylic', 'briefs', 'wifi', 'or', 'sr']);
+const isCleanSearchKeyword = (rawKw) => {
+    const kw = String(rawKw || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (kw.length < 3 || kw.length > 60) return false;
+    if (JUNK_KW_EXACT.has(kw)) return false;
+    if (JUNK_KW_PATTERNS.some((re) => re.test(kw))) return false;
+    return true;
+};
 const IN_STOCK_CLAUSE = "status = 'in_stock' AND COALESCE(quantity, 0) > 0 AND COALESCE(is_deleted, 0) = 0";
 
 // Drops any row that is out_of_stock, quantity <= 0, deleted, OR has variants where ALL variants have stock <= 0
@@ -191,13 +221,9 @@ const constructProductCards = async (rawProducts, preloaded = {}) => {
 const saveSearchKeyword = async (rawKeyword, productCount) => {
     try {
         // 🔴 RULE 1: Agar 0 products mili hain, tou database mein save MAT KARO (Spam & Soft 404 protection)
-        if (!rawKeyword || productCount === 0) return; 
-        
+        if (!rawKeyword || productCount < 2) return;
         const cleanKeyword = rawKeyword.trim().toLowerCase().replace(/\s+/g, ' ');
-        
-        // 🔴 RULE 2: Length & Injection Check
-        if (cleanKeyword.length < 3 || cleanKeyword.length > 60) return; 
-        if (/[<>{}]/.test(cleanKeyword)) return; 
+        if (!isCleanSearchKeyword(cleanKeyword)) return; 
 
         // 🟢 RULE 3: Insert OR Increment Search Count (Duplicates Prevention)
         const sql = `
@@ -899,17 +925,18 @@ exports.getProductBySlug = async (req, res) => {
         // 1. Check Redis Cache
         const cachedProduct = await redis.get(productCacheKey);
         if (cachedProduct) {
-            console.log(`⚡ [REDIS HIT] Serving Product "${decodedParam}" from Cache`);
-            await redis.hIncrBy('product_views_buffer', JSON.parse(cachedProduct).id, 1);
-            res.setHeader('Cache-Control', (typeof isOosPdp !== 'undefined' && isOosPdp) ? 'public, max-age=300' : CACHE_HEADER);
-            return res.json(JSON.parse(cachedProduct));
+            const parsedCached = JSON.parse(cachedProduct);
+            const cachedOos = String(parsedCached.status || '').toLowerCase() !== 'in_stock' || Number(parsedCached.quantity || 0) <= 0;
+            await redis.hIncrBy('product_views_buffer', String(parsedCached.id), 1);
+            res.setHeader('Cache-Control', cachedOos ? 'public, max-age=300' : CACHE_HEADER);
+            return res.json(parsedCached);
         }
 
         console.log(`🟢 [ORACLE DB] Cache Miss! Fetching Product "${decodedParam}" from Postgres...`);
 
         // 2. 🟢 SQL Query (Added warranty_type & warranty_details)
         let result = await db.oracle.query(
-            "SELECT id, supplier_id, category_id, title, description, price, discounted_price, quantity, status, sku, slug, image_url, image_urls, video_url, package_information, colors, sizes, season, warranty_type, warranty_details FROM products WHERE id = $1 OR slug = $1 LIMIT 1", 
+            "SELECT id, supplier_id, category_id, title, description, price, discounted_price, quantity, status, sku, slug, image_url, image_urls, video_url, package_information, colors, sizes, season, warranty_type, warranty_details, views FROM products WHERE id = $1 OR slug = $1 LIMIT 1", 
             [decodedParam]
         );
 
@@ -922,7 +949,7 @@ exports.getProductBySlug = async (req, res) => {
             const peeledSlug = parts.slice(0, parts.length - 2).join('-');
 
             result = await db.oracle.query(
-                "SELECT id, supplier_id, category_id, title, description, price, discounted_price, quantity, status, sku, slug, image_url, image_urls, video_url, package_information, colors, sizes, season, warranty_type, warranty_details FROM products WHERE sku = $1 OR sku = $2 OR slug = $3 OR id = $2 LIMIT 1", 
+                "SELECT id, supplier_id, category_id, title, description, price, discounted_price, quantity, status, sku, slug, image_url, image_urls, video_url, package_information, colors, sizes, season, warranty_type, warranty_details, views FROM products WHERE sku = $1 OR sku = $2 OR slug = $3 OR id = $2 LIMIT 1", 
                 [fullSku, lastPart, peeledSlug]
             );
         }
@@ -991,7 +1018,7 @@ const [varRes, supRes, revRes, relRes, catRes, promotedRes, favCountRes, discoun
             supplier_id: product.supplier_id,
             category_id: product.category_id,
             title: parsed.title,
-            slug: parsed.slug,
+            slug: cleanProductSlugBackend(parsed.slug, null, parsed.id),
             sku: parsed.sku,
             description: parsed.description,
             price: parseFloat(parsed.price || 0),
@@ -1346,7 +1373,7 @@ exports.getSitemapUrls = async (req, res) => {
         const page = parseInt(req.query.page) || 1;
         const limit = parseInt(req.query.limit) || 1000;
         const offset = (page - 1) * limit;
-        const cacheKey = `sitemap_urls_v3_p${page}_l${limit}`;
+        const cacheKey = `sitemap_urls_v4_p${page}_l${limit}`;
 
         // 1. Check Redis Super Cache
         const cached = await redis.get(cacheKey);
@@ -1373,7 +1400,10 @@ exports.getSitemapUrls = async (req, res) => {
         ]);
 
         const response = {
-            products: dataRes.rows,
+            products: (dataRes.rows || []).map((row) => ({
+                ...row,
+                slug: cleanProductSlugBackend(row.slug, null, '')
+            })),
             totalCount: parseInt(countRes.rows[0].total)
         };
 
@@ -1424,7 +1454,7 @@ exports.getGoogleShoppingProducts = async (req, res) => {
         const page = parseInt(req.query.page) || 1;
         const limit = parseInt(req.query.limit) || 1000;
         const offset = (page - 1) * limit;
-        const cacheKey = `google_json_feed_v2_pg_${page}`;
+        const cacheKey = `google_json_feed_v3_pg_${page}`;
 
         // 1. Check Redis Super Cache
         const cachedData = await redis.get(cacheKey);
@@ -1458,7 +1488,8 @@ exports.getGoogleShoppingProducts = async (req, res) => {
                 id: p.sku || `SJ10-${p.id}`,
                 title: p.title,
                 description: p.description,
-                link: `https://www.sj10.pk/products/${p.slug}${p.sku ? '-' + p.sku : ''}`,
+                slug: cleanProductSlugBackend(p.slug, p.sku, p.id),
+                link: `https://www.sj10.pk/products/${encodeURIComponent(cleanProductSlugBackend(p.slug, p.sku, p.id))}`,
                 image_links: imageList, 
                 price: parseFloat(p.price || 0),
                 sale_price: parseFloat(p.discounted_price || p.price || 0),
@@ -1480,7 +1511,7 @@ exports.getGoogleShoppingProducts = async (req, res) => {
     }
 };
 exports.getGoogleShoppingMasterFeed = async (req, res) => {
-  const cacheKey = "google_shopping_xml_master_v2";
+  const cacheKey = "google_shopping_xml_master_v3";
   try {
     // 1. Check Redis First
     const cachedXml = await redis.get(cacheKey);
@@ -1501,7 +1532,7 @@ exports.getGoogleShoppingMasterFeed = async (req, res) => {
     let xml = `<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0" xmlns:g="http://base.google.com/ns/1.0">\n<channel>\n<title>SJ10.pk Master Product Feed</title>\n<link>${BASE_URL}</link>\n<description>Best Online Shopping in Pakistan</description>`;
 
     allProducts.forEach(p => {
-        const fullLink = `${BASE_URL}/products/${p.slug}${p.sku ? '-' + p.sku : ''}`;
+        const fullLink = `${BASE_URL}/products/${encodeURIComponent(cleanProductSlugBackend(p.slug, p.sku, p.id))}`;
         let imageUrl = p.image_url || "";
         try {
             if (p.image_urls) {
@@ -1868,7 +1899,7 @@ exports.getSearchSitemapChunk = async (req, res) => {
     const page = parseInt(rawPage, 10) || 1;
     const limit = 1000;
     const offset = (page - 1) * limit;
-    const cacheKey = `google_search_sitemap_chunk_v13_page_${page}`;
+    const cacheKey = `google_search_sitemap_chunk_v14_page_${page}`;
 
     try {
         const cachedXml = await redis.get(cacheKey).catch(() => null);
@@ -1944,7 +1975,7 @@ exports.getSearchSitemapChunk = async (req, res) => {
 
         for (const row of keywords) {
             const cleanKw = String(row.keyword || '').trim().toLowerCase();
-            if (!cleanKw) continue;
+            if (!isCleanSearchKeyword(cleanKw)) continue;
             const fullUrl = `${BASE_URL}/search?q=${encodeURIComponent(cleanKw)}`;
             const kwWords = cleanKw.split(/[^a-z0-9]+/).filter((w) => w.length >= 3);
             let matched = null;

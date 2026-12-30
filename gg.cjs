@@ -1,76 +1,76 @@
-// Script A: Patch ONLY services/analyticsService.js for Flutter App channel ('app' vs 'web')
-// Does NOT touch productController.js / aiProductController.js (already verified!)
-// Run inside: sj10-products-backend vercel -> node gg.cjs
+// Batch 3 (Cleanup): Remove unused Cloudinary resize branch from ProductCards + ensure merchant.tsv uses buildProductSlug
+// Run inside: sj10-shoping-main -> node gg.cjs
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const crypto = require('crypto');
 
-const file = path.join(process.cwd(), 'services', 'analyticsService.js');
-if (!fs.existsSync(file)) { console.error('❌ Missing services/analyticsService.js'); process.exit(1); }
-if (!fs.existsSync(file + '.bak_app')) fs.copyFileSync(file, file + '.bak_app');
-
-const safeReplace = (src, target, repl) =>
-  src.includes(target) ? src.replace(target, () => repl) : src;
-
-let a = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-
-if (a.includes('const isFlutterAppHit')) {
-  console.log('  [SKIP] services/analyticsService.js already has Flutter App tracking!');
-} else {
-  a = safeReplace(
-    a,
-    `  if (!ua || ua.length < 15) return { isBot: true, ua, reason: 'missing_ua' };`,
-    `  const isFlutterApp = body.platform === 'flutter_app' || /dart\\/|sj10app/i.test(ua);\n  if (!isFlutterApp && (!ua || ua.length < 15)) return { isBot: true, ua, reason: 'missing_ua' };`
-  );
-  a = safeReplace(
-    a,
-    `  if (!hasSignedInUser && ipGeo && ipGeo.is_datacenter) {`,
-    `  if (!isFlutterApp && !hasSignedInUser && ipGeo && ipGeo.is_datacenter) {`
-  );
-  a = safeReplace(
-    a,
-    `    const parsedUA = parseUserAgent(req.headers['user-agent'] || '');`,
-    `    const isFlutterAppHit = body.platform === 'flutter_app' || /dart\\/|sj10app/i.test(String(req.headers['user-agent'] || ''));\n    const parsedUA = isFlutterAppHit ? { type: 'Mobile App', os: body.app_os || (/iphone|ipad|ios/i.test(String(body.device_model || '')) ? 'iOS' : 'Android'), browser: 'SJ10 Flutter App' } : parseUserAgent(req.headers['user-agent'] || '');`
-  );
-  a = safeReplace(
-    a,
-    `        session_id: sessionId,\n        visitor_id: visitorId,`,
-    `        session_id: sessionId,\n        visitor_id: visitorId,\n        channel: isFlutterAppHit ? 'app' : 'web',`
-  );
-  a = safeReplace(
-    a,
-    `        referrer: parseReferrerSource(body.referrer),`,
-    `        referrer: isFlutterAppHit ? 'SJ10 App' : parseReferrerSource(body.referrer),`
-  );
-  a = safeReplace(
-    a,
-    `if (typeof body.active_delta_sec === 'number' && body.active_delta_sec > 0 && body.active_delta_sec <= 60) {`,
-    `if (typeof body.active_delta_sec === 'number' && body.active_delta_sec > 0 && body.active_delta_sec <= 120) {`
-  );
-  a = safeReplace(
-    a,
-    `    session_id: s.session_id,\n    visitor_id: s.visitor_id,`,
-    `    session_id: s.session_id,\n    visitor_id: s.visitor_id,\n    channel: s.channel || (s.device && s.device.type === 'Mobile App' ? 'app' : 'web'),`
-  );
-  a = safeReplace(
-    a,
-    `  const newVisitors = new Set();`,
-    `  const newVisitors = new Set();\n  const appVisitors = new Set();\n  const webVisitors = new Set();\n  let appSessions = 0, appDurationSum = 0;`
-  );
-  a = safeReplace(
-    a,
-    `    if (s.is_returning) returningVisitors.add(s.visitor_id);\n    else newVisitors.add(s.visitor_id);`,
-    `    if (s.is_returning) returningVisitors.add(s.visitor_id);\n    else newVisitors.add(s.visitor_id);\n    const isAppSess = s.channel === 'app' || (s.device && s.device.type === 'Mobile App');\n    if (isAppSess) { appVisitors.add(s.visitor_id); appSessions++; appDurationSum += Number(s.duration_sec || 0); }\n    else webVisitors.add(s.visitor_id);`
-  );
-  a = safeReplace(
-    a,
-    `      guest_visitors: guestVisitors.size,`,
-    `      guest_visitors: guestVisitors.size,\n      app_visitors: appVisitors.size,\n      web_visitors: webVisitors.size,\n      app_sessions: appSessions,\n      app_avg_duration_sec: appSessions > 0 ? Math.round(appDurationSum / appSessions) : 0,`
-  );
-  fs.writeFileSync(file, a, 'utf8');
-  console.log('  [OK]   Patched services/analyticsService.js for Flutter App!');
+const ROOT = process.cwd();
+if (!fs.existsSync(path.join(ROOT, 'src', 'app', 'layout.tsx'))) {
+  console.error('[ERROR] Yeh script sj10-shoping-main folder ke andar chalayein!');
+  process.exit(1);
 }
 
-execSync(`node --check "${file}"`, { stdio: 'inherit' });
-console.log('✅ [PASS] services/analyticsService.js syntax OK! Deploy: node deploy-products.cjs');
+const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+const backupRoot = path.join(ROOT, '_seo_backups');
+const backupName = 'batch3_' + stamp;
+const backupDir = path.join(backupRoot, backupName);
+fs.mkdirSync(backupDir, { recursive: true });
+
+const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
+const manifest = { createdAt: new Date().toISOString(), backupDir: backupName, files: [], createdFiles: [] };
+
+function patchFile(rel, fn) {
+  const full = path.join(ROOT, rel);
+  if (!fs.existsSync(full)) return console.log('  [MISS]    ' + rel);
+  const origBuf = fs.readFileSync(full);
+  const orig = origBuf.toString('utf8').replace(/\r\n/g, '\n');
+  const next = fn(orig);
+  if (next !== orig) {
+    const dest = path.join(backupDir, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, origBuf);
+    manifest.files.push({ rel, bytes: origBuf.length, sha256: sha256(origBuf) });
+    fs.writeFileSync(full, next, 'utf8');
+    console.log('  [PATCHED] ' + rel);
+  } else {
+    console.log('  [OK]      ' + rel + ' (already clean)');
+  }
+}
+
+console.log('=======================================================');
+console.log('  SJ10 SEO BATCH 3 (CLEANUP - R2 PURE WEBP)');
+console.log('=======================================================');
+
+// 1. Remove unused Cloudinary branch from ProductCard & ProductCardLite (R2 WebP already compressed!)
+for (const rel of ['src/components/ProductCard.tsx', 'src/components/ProductCardLite.tsx']) {
+  patchFile(rel, (s) => {
+    return s.replace(
+      "  if (!path.startsWith('http') && !path.startsWith('/')) {\n    url = R2_DOMAIN + '/' + path;\n  } else if (url.includes('cloudinary.com') && url.includes('/upload/') && !url.includes('/upload/w_')) {\n    url = url.replace('/upload/', '/upload/w_400,c_limit,q_auto:eco,f_webp/');\n  }\n  return url;",
+      "  if (!path.startsWith('http') && !path.startsWith('/')) {\n    url = R2_DOMAIN + '/' + path;\n  }\n  return url;"
+    );
+  });
+}
+
+// 2. Verify/clean merchant.tsv/route.ts (double-URL proof)
+patchFile('src/app/feed/merchant.tsv/route.ts', (s) => {
+  if (!s.includes('buildProductSlug')) {
+    s = s.replace(
+      "import { NextRequest } from 'next/server';",
+      "import { NextRequest } from 'next/server';\nimport { buildProductSlug } from '@/lib/productPricing';"
+    );
+  }
+  s = s.replace(
+    /let slug = String\(p\.link \|\| p\.slug \|\| ''\);\s*\n\s*if \(p\.sku && slug && !slug\.toLowerCase\(\)\.endsWith\(String\(p\.sku\)\.toLowerCase\(\)\)\) \{\s*\n\s*slug = slug \+ '-' \+ p\.sku;\s*\n\s*\}/,
+    "const slug = buildProductSlug(p.slug || p.link, p.sku, p.id);"
+  );
+  return s;
+});
+
+fs.writeFileSync(path.join(backupDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+fs.writeFileSync(path.join(backupRoot, 'latest.txt'), backupName, 'utf8');
+
+console.log('\n=======================================================');
+console.log('  BATCH 3 COMPLETE! Backup: _seo_backups/' + backupName);
+console.log('  Rollback: node restore_seo.cjs');
+console.log('=======================================================');

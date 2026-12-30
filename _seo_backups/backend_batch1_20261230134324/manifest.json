@@ -1,0 +1,11 @@
+{
+  "createdAt": "2026-12-30T13:43:24.201Z",
+  "backupDir": "backend_batch1_20261230134324",
+  "files": [
+    {
+      "rel": "controllers/productController.js",
+      "bytes": 96136,
+      "sha256": "cefe6c39b559e707523a3b1cd66fd313a49b81afc60ac9552a3d13530ddd13c3"
+    }
+  ]
+}
