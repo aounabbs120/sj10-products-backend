@@ -45,9 +45,9 @@ const filterAvailableProducts = async (rows) => {
     try {
         const ids = [...new Set(alive.map((p) => String(p.id).trim()).filter(Boolean))];
         if (ids.length === 0) return alive;
-        const ph = ids.map((_, i) => `${i + 1}`).join(',');
+        const ph = ids.map((_, i) => '$' + (i + 1)).join(',');
         const vRes = await db.oracle.query(
-            `SELECT product_id, MAX(COALESCE(stock, 0)) AS max_stock FROM variants WHERE product_id IN (${ph}) GROUP BY product_id`,
+            'SELECT product_id, MAX(COALESCE(stock, 0)) AS max_stock FROM variants WHERE product_id IN (' + ph + ') GROUP BY product_id',
             ids
         );
         const allOutVariantSet = new Set();
@@ -66,9 +66,9 @@ const filterAvailableProducts = async (rows) => {
 const getProductsFromOracleByIds = async (ids) => {
     if (!ids || ids.length === 0) return [];
     try {
-        const placeholders = ids.map((_, i) => `${i + 1}`).join(',');
+        const placeholders = ids.map((_, i) => '$' + (i + 1)).join(',');
         const res = await db.oracle.query(
-            `SELECT * FROM products WHERE id IN (${placeholders}) AND ${IN_STOCK_CLAUSE}`,
+            'SELECT * FROM products WHERE id IN (' + placeholders + ') AND ' + IN_STOCK_CLAUSE,
             ids
         );
         return await filterAvailableProducts(res.rows || []);

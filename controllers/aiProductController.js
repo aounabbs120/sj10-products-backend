@@ -264,15 +264,7 @@ exports.aiSearchProducts = async (req, res) => {
         if (out.length > 0 && db.oracle) {
             try {
                 const chkIds = out.map((x) => x.id);
-                const cp = chkIds.map((_, i) => ' searchUrl: BASE_SITE + '/search?q=' + encodeURIComponent(coreStr || rawQ), products: out };
-        if (redis && typeof redis.setEx === 'function') redis.setEx(cacheKey, 600, JSON.stringify(payload)).catch(() => {});
-        return res.status(200).json(payload);
-    } catch (err) {
-        console.error('AI Search Products Error:', err.message);
-        return res.status(500).json({ success: false, totalFound: 0, products: [], backendError: true });
-    }
-};
- + (i + 1)).join(',');
+                const cp = chkIds.map((_, i) => '$' + (i + 1)).join(',');
                 const vr = await db.oracle.query('SELECT product_id, MAX(COALESCE(stock, 0)) AS ms FROM variants WHERE product_id IN (' + cp + ') GROUP BY product_id', chkIds);
                 const deadSet = new Set((vr.rows || []).filter((r) => parseInt(r.ms || 0, 10) <= 0).map((r) => String(r.product_id)));
                 if (deadSet.size > 0) {
