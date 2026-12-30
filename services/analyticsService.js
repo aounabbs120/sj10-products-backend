@@ -162,12 +162,13 @@ function isBotRequest(req, body = {}, ipGeo = null) {
   const ua = String(req.headers['user-agent'] || body.ua || '').trim();
   const hasSignedInUser = Boolean(body.user && body.user.id);
 
-  if (!ua || ua.length < 15) return { isBot: true, ua, reason: 'missing_ua' };
+  const isFlutterApp = body.platform === 'flutter_app' || /dart\/|sj10app/i.test(ua);
+  if (!isFlutterApp && (!ua || ua.length < 15)) return { isBot: true, ua, reason: 'missing_ua' };
   if (BOT_UA_REGEX.test(ua)) return { isBot: true, ua, reason: 'bot_ua' };
   if (body.webdriver === true || body.is_bot === true || body.event_type === 'bot_hit') return { isBot: true, ua, reason: 'webdriver' };
 
   // Guest traffic coming from cloud/VPS datacenter IPs (e.g. AWS/DigitalOcean/Oracle SG) -> classify as Bot!
-  if (!hasSignedInUser && ipGeo && ipGeo.is_datacenter) {
+  if (!isFlutterApp && !hasSignedInUser && ipGeo && ipGeo.is_datacenter) {
     return { isBot: true, ua, reason: 'datacenter_ip', isDatacenter: true };
   }
 
@@ -385,7 +386,8 @@ exports.recordAnalyticsEvent = async (req, res) => {
 
     if (!sessionId || !visitorId) return res.status(204).end();
 
-    const parsedUA = parseUserAgent(req.headers['user-agent'] || '');
+    const isFlutterAppHit = body.platform === 'flutter_app' || /dart\/|sj10app/i.test(String(req.headers['user-agent'] || ''));
+    const parsedUA = isFlutterAppHit ? { type: 'Mobile App', os: body.app_os || (/iphone|ipad|ios/i.test(String(body.device_model || '')) ? 'iOS' : 'Android'), browser: 'SJ10 Flutter App' } : parseUserAgent(req.headers['user-agent'] || '');
     const loc = extractLocationFromReq(req, body, ipGeo);
 
     // Accurate Returning vs New check (Client visit_count > 1 OR Redis known visitor history)
@@ -410,6 +412,7 @@ exports.recordAnalyticsEvent = async (req, res) => {
       session = {
         session_id: sessionId,
         visitor_id: visitorId,
+        channel: isFlutterAppHit ? 'app' : 'web',
         visit_number: Math.max(1, parseInt(body.visit_count) || 1),
         is_returning: isKnownPreviously,
         is_logged_in: Boolean(body.user && body.user.id),
@@ -447,7 +450,7 @@ exports.recordAnalyticsEvent = async (req, res) => {
           save_data: Boolean(body.network && body.network.save_data),
         },
         location: loc,
-        referrer: parseReferrerSource(body.referrer),
+        referrer: isFlutterAppHit ? 'SJ10 App' : parseReferrerSource(body.referrer),
         landing_page: String(body.path || '/').slice(0, 200),
         current_page: String(body.path || '/').slice(0, 200),
         current_title: String(body.title || '').slice(0, 140),
@@ -513,7 +516,7 @@ exports.recordAnalyticsEvent = async (req, res) => {
     session.last_seen = nowIso;
     session.duration_sec = Math.max(0, Math.round((nowMs - new Date(session.entry_time).getTime()) / 1000));
 
-    if (typeof body.active_delta_sec === 'number' && body.active_delta_sec > 0 && body.active_delta_sec <= 60) {
+    if (typeof body.active_delta_sec === 'number' && body.active_delta_sec > 0 && body.active_delta_sec <= 120) {
       session.active_sec = (session.active_sec || 0) + Math.round(body.active_delta_sec);
     }
     if (typeof body.tab_visible === 'boolean') session.tab_visible = body.tab_visible;
@@ -656,6 +659,9 @@ function buildDailySummary(dateStr, sessionsList = [], botData = null) {
   const guestVisitors = new Set();
   const returningVisitors = new Set();
   const newVisitors = new Set();
+  const appVisitors = new Set();
+  const webVisitors = new Set();
+  let appSessions = 0, appDurationSum = 0;
   const productMap = new Map();
   const pageMap = new Map();
   const searchMap = new Map();
@@ -679,6 +685,9 @@ function buildDailySummary(dateStr, sessionsList = [], botData = null) {
     else guestVisitors.add(s.visitor_id);
     if (s.is_returning) returningVisitors.add(s.visitor_id);
     else newVisitors.add(s.visitor_id);
+    const isAppSess = s.channel === 'app' || (s.device && s.device.type === 'Mobile App');
+    if (isAppSess) { appVisitors.add(s.visitor_id); appSessions++; appDurationSum += Number(s.duration_sec || 0); }
+    else webVisitors.add(s.visitor_id);
 
     const devType = (s.device && s.device.type) || 'Desktop';
     const brName = (s.device && s.device.browser) || 'Other';
@@ -781,6 +790,10 @@ function buildDailySummary(dateStr, sessionsList = [], botData = null) {
       returning_visitors: returningVisitors.size,
       logged_in_visitors: loggedInVisitors.size,
       guest_visitors: guestVisitors.size,
+      app_visitors: appVisitors.size,
+      web_visitors: webVisitors.size,
+      app_sessions: appSessions,
+      app_avg_duration_sec: appSessions > 0 ? Math.round(appDurationSum / appSessions) : 0,
       total_sessions: totalSessions,
       pageviews,
       product_views: productViews,
@@ -811,6 +824,7 @@ function toColdCompactRecords(sessionsList = []) {
   return sessionsList.map((s) => ({
     session_id: s.session_id,
     visitor_id: s.visitor_id,
+    channel: s.channel || (s.device && s.device.type === 'Mobile App' ? 'app' : 'web'),
     visit_number: s.visit_number || 1,
     is_returning: Boolean(s.is_returning),
     is_logged_in: Boolean(s.is_logged_in),
